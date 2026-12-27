@@ -1,0 +1,431 @@
+//! Writing the mix as a DAWproject file (version 1.0 of the format): a ZIP archive holding
+//! `project.xml`, `metadata.xml` and the sound.
+//!
+//! The arrangement is in beats, as a host writes it, and the sound is marked as played as it is,
+//! unstretched: the tempo only places the clips and the automation, so the project must stay at
+//! the tempo it was written at.
+//!
+//! The layout follows the example project of the specification (saved by Bitwig Studio 5.0) and
+//! what the Reaper converter of J. Moßgraber writes for it: a lane per track, holding its clips
+//! and the points of its automation, which aim at the volume of the track by its identifier.
+
+use crate::zip::Zip;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, BufWriter};
+use std::path::{Path, PathBuf};
+
+/// A band of the equaliser of a track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Band {
+    HighPass { frequency: f64 },
+    Bell { frequency: f64, q: f64, gain_db: f64 },
+}
+
+/// Q of the high-pass filters: no bump at the corner.
+pub const HIGH_PASS_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// One track of the project, with everything decided for it.
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub name: String,
+    pub colour: &'static str,
+    /// The file the sound is read from.
+    pub source: PathBuf,
+    pub channels: usize,
+    pub rate: u32,
+    pub seconds: f64,
+    /// Fader, in decibels.
+    pub volume_db: f64,
+    /// −1 (left) to 1 (right).
+    pub pan: f64,
+    pub bands: Vec<Band>,
+    /// Moves of the fader around `volume_db`: seconds and decibels, joined by straight lines.
+    pub ride: Vec<(f64, f64)>,
+}
+
+/// The fader of the format goes from silence to twice the level (+6 dB).
+fn linear(db: f64) -> f64 {
+    10f64.powf(db / 20.0).clamp(0.0, 2.0)
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            // Control characters have no place in XML 1.0, escaped or not.
+            c if (c as u32) < 0x20 && c != '\t' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Names of the sounds inside the archive: the name of each file, kept to what every system
+/// accepts, and numbered where two tracks would otherwise share one.
+pub fn archive_names(tracks: &[Track]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for track in tracks {
+        let stem = track
+            .source
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let clean: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean = if clean.trim().is_empty() {
+            "audio".to_string()
+        } else {
+            clean.trim().to_string()
+        };
+        let taken = |name: &str| names.iter().any(|other| other.eq_ignore_ascii_case(name));
+        let mut name = format!("audio/{clean}.wav");
+        let mut number = 2;
+        while taken(&name) {
+            name = format!("audio/{clean} ({number}).wav");
+            number += 1;
+        }
+        names.push(name);
+    }
+    names
+}
+
+struct Ids(usize);
+
+impl Ids {
+    fn next(&mut self) -> String {
+        self.0 += 1;
+        format!("id{}", self.0)
+    }
+}
+
+/// The `project.xml` of these tracks. With `linked`, the sound stays where it is and the project
+/// points at it; otherwise it is expected in the archive under [`archive_names`].
+pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
+    let mut ids = Ids(0);
+    let names = archive_names(tracks);
+    let beats = |seconds: f64| seconds * bpm / 60.0;
+    let mut x = String::new();
+    // Writing to a string cannot fail.
+    let _ = writeln!(x, r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
+    let _ = writeln!(x, r#"<Project version="1.0">"#);
+    let _ = writeln!(
+        x,
+        r#"  <Application name="Régie" version="{}"/>"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(x, "  <Transport>");
+    let _ = writeln!(
+        x,
+        r#"    <Tempo max="666.000000" min="20.000000" unit="bpm" value="{bpm:.6}" id="{}" name="Tempo"/>"#,
+        ids.next()
+    );
+    let _ = writeln!(
+        x,
+        r#"    <TimeSignature denominator="4" numerator="4" id="{}"/>"#,
+        ids.next()
+    );
+    let _ = writeln!(x, "  </Transport>");
+    let _ = writeln!(x, "  <Structure>");
+
+    let master_track = ids.next();
+    let master_channel = ids.next();
+    let mut volumes = Vec::new();
+    let mut track_ids = Vec::new();
+    for track in tracks {
+        let track_id = ids.next();
+        let _ = writeln!(
+            x,
+            r#"    <Track contentType="audio" loaded="true" id="{track_id}" name="{}" color="{}">"#,
+            escape(&track.name),
+            track.colour
+        );
+        let _ = writeln!(
+            x,
+            r#"      <Channel audioChannels="2" destination="{master_channel}" role="regular" solo="false" id="{}">"#,
+            ids.next()
+        );
+        if !track.bands.is_empty() {
+            let _ = writeln!(x, "        <Devices>");
+            let _ = writeln!(
+                x,
+                r#"          <Equalizer deviceName="EQ" deviceRole="audioFX" loaded="true" id="{}" name="EQ">"#,
+                ids.next()
+            );
+            let _ = writeln!(
+                x,
+                r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
+                ids.next()
+            );
+            for band in &track.bands {
+                let (kind, frequency, q, gain) = match *band {
+                    Band::HighPass { frequency } => ("highPass", frequency, HIGH_PASS_Q, None),
+                    Band::Bell { frequency, q, gain_db } => ("bell", frequency, q, Some(gain_db)),
+                };
+                let order = if gain.is_none() { r#" order="2""# } else { "" };
+                let _ = writeln!(x, r#"            <Band type="{kind}"{order}>"#);
+                let _ = writeln!(
+                    x,
+                    r#"              <Freq max="20000.000000" min="20.000000" unit="hertz" value="{frequency:.6}" id="{}" name="Freq"/>"#,
+                    ids.next()
+                );
+                if let Some(gain) = gain {
+                    let _ = writeln!(
+                        x,
+                        r#"              <Gain max="24.000000" min="-24.000000" unit="decibel" value="{gain:.6}" id="{}" name="Gain"/>"#,
+                        ids.next()
+                    );
+                }
+                let _ = writeln!(
+                    x,
+                    r#"              <Q max="20.000000" min="0.100000" unit="linear" value="{q:.6}" id="{}" name="Q"/>"#,
+                    ids.next()
+                );
+                let _ = writeln!(
+                    x,
+                    r#"              <Enabled value="true" id="{}" name="Enabled"/>"#,
+                    ids.next()
+                );
+                let _ = writeln!(x, "            </Band>");
+            }
+            let _ = writeln!(x, "          </Equalizer>");
+            let _ = writeln!(x, "        </Devices>");
+        }
+        let _ = writeln!(x, r#"        <Mute value="false" id="{}" name="Mute"/>"#, ids.next());
+        let _ = writeln!(
+            x,
+            r#"        <Pan max="1.000000" min="0.000000" unit="normalized" value="{:.6}" id="{}" name="Pan"/>"#,
+            (0.5 + 0.5 * track.pan).clamp(0.0, 1.0),
+            ids.next()
+        );
+        let volume = ids.next();
+        let _ = writeln!(
+            x,
+            r#"        <Volume max="2.000000" min="0.000000" unit="linear" value="{:.6}" id="{volume}" name="Volume"/>"#,
+            linear(track.volume_db)
+        );
+        let _ = writeln!(x, "      </Channel>");
+        let _ = writeln!(x, "    </Track>");
+        volumes.push(volume);
+        track_ids.push(track_id);
+    }
+    let _ = writeln!(
+        x,
+        r#"    <Track contentType="audio notes" loaded="true" id="{master_track}" name="Master">"#
+    );
+    let _ = writeln!(
+        x,
+        r#"      <Channel audioChannels="2" role="master" solo="false" id="{master_channel}">"#
+    );
+    let _ = writeln!(x, r#"        <Mute value="false" id="{}" name="Mute"/>"#, ids.next());
+    let _ = writeln!(
+        x,
+        r#"        <Pan max="1.000000" min="0.000000" unit="normalized" value="0.500000" id="{}" name="Pan"/>"#,
+        ids.next()
+    );
+    let _ = writeln!(
+        x,
+        r#"        <Volume max="2.000000" min="0.000000" unit="linear" value="1.000000" id="{}" name="Volume"/>"#,
+        ids.next()
+    );
+    let _ = writeln!(x, "      </Channel>");
+    let _ = writeln!(x, "    </Track>");
+    let _ = writeln!(x, "  </Structure>");
+
+    let _ = writeln!(x, r#"  <Arrangement id="{}">"#, ids.next());
+    let _ = writeln!(x, r#"    <Lanes timeUnit="beats" id="{}">"#, ids.next());
+    for (index, track) in tracks.iter().enumerate() {
+        let _ = writeln!(x, r#"      <Lanes track="{}" id="{}">"#, track_ids[index], ids.next());
+        let _ = writeln!(x, r#"        <Clips id="{}">"#, ids.next());
+        // A clip on the arrangement that holds a clip of sound, as Bitwig Studio writes its own:
+        // the outer one is the box on the timeline, the inner one what plays in it.
+        let _ = writeln!(
+            x,
+            r#"          <Clip time="0.0" duration="{:.9}" contentTimeUnit="beats" playStart="0.0" name="{}">"#,
+            beats(track.seconds),
+            escape(&track.name)
+        );
+        let _ = writeln!(x, r#"            <Clips id="{}">"#, ids.next());
+        let _ = writeln!(
+            x,
+            r#"              <Clip time="0.0" duration="{:.9}" contentTimeUnit="beats" playStart="0.0">"#,
+            beats(track.seconds)
+        );
+        // "raw": played as it is, neither stretched nor tuned to the tempo.
+        let _ = writeln!(
+            x,
+            r#"                <Audio algorithm="raw" channels="{}" duration="{:.9}" sampleRate="{}" id="{}">"#,
+            track.channels,
+            track.seconds,
+            track.rate,
+            ids.next()
+        );
+        let _ = if linked {
+            writeln!(
+                x,
+                r#"                  <File path="{}" external="true"/>"#,
+                escape(&track.source.to_string_lossy())
+            )
+        } else {
+            writeln!(x, r#"                  <File path="{}"/>"#, escape(&names[index]))
+        };
+        let _ = writeln!(x, "                </Audio>");
+        let _ = writeln!(x, "              </Clip>");
+        let _ = writeln!(x, "            </Clips>");
+        let _ = writeln!(x, "          </Clip>");
+        let _ = writeln!(x, "        </Clips>");
+        if !track.ride.is_empty() {
+            let _ = writeln!(
+                x,
+                r#"        <Points timeUnit="beats" unit="linear" id="{}">"#,
+                ids.next()
+            );
+            let _ = writeln!(x, r#"          <Target parameter="{}"/>"#, volumes[index]);
+            for &(seconds, db) in &track.ride {
+                let _ = writeln!(
+                    x,
+                    r#"          <RealPoint time="{:.6}" value="{:.6}" interpolation="linear"/>"#,
+                    beats(seconds),
+                    linear(track.volume_db + db)
+                );
+            }
+            let _ = writeln!(x, "        </Points>");
+        }
+        let _ = writeln!(x, "      </Lanes>");
+    }
+    let _ = writeln!(x, r#"      <Lanes track="{master_track}" id="{}">"#, ids.next());
+    let _ = writeln!(x, r#"        <Clips id="{}"/>"#, ids.next());
+    let _ = writeln!(x, "      </Lanes>");
+    let _ = writeln!(x, "    </Lanes>");
+    let _ = writeln!(x, "  </Arrangement>");
+    let _ = writeln!(x, "  <Scenes/>");
+    let _ = writeln!(x, "</Project>");
+    x
+}
+
+pub fn metadata_xml(title: &str, comment: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<MetaData>\n  <Title>{}</Title>\n  <Comment>{}</Comment>\n</MetaData>\n",
+        escape(title),
+        escape(comment)
+    )
+}
+
+/// Writes the project file. Unless `linked`, the sound of every track is copied into it as it is.
+pub fn write(path: &Path, tracks: &[Track], bpm: f64, linked: bool, title: &str, comment: &str) -> io::Result<()> {
+    let mut zip = Zip::new(BufWriter::new(File::create(path)?));
+    zip.add("project.xml", project_xml(tracks, bpm, linked).as_bytes())?;
+    zip.add("metadata.xml", metadata_xml(title, comment).as_bytes())?;
+    if !linked {
+        for (track, name) in tracks.iter().zip(archive_names(tracks)) {
+            zip.add(&name, File::open(&track.source)?)?;
+        }
+    }
+    zip.finish().map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(name: &str) -> Track {
+        Track {
+            name: name.to_string(),
+            colour: "#9a9a9a",
+            source: PathBuf::from(format!("/stems/{name}.wav")),
+            channels: 1,
+            rate: 48_000,
+            seconds: 30.0,
+            volume_db: -6.0,
+            pan: -0.5,
+            bands: vec![
+                Band::HighPass { frequency: 80.0 },
+                Band::Bell {
+                    frequency: 2_500.0,
+                    q: 1.4,
+                    gain_db: -2.0,
+                },
+            ],
+            ride: vec![(0.0, 0.0), (10.0, 1.5), (20.0, -1.0)],
+        }
+    }
+
+    #[test]
+    fn the_fader_the_pan_and_the_filters_are_written_in_the_units_of_the_format() {
+        let xml = project_xml(&[track("Voix")], 120.0, false);
+        // −6 dB is half the level, and half way to the left is a quarter of the way across.
+        assert!(xml.contains(r#"unit="linear" value="0.501187""#), "{xml}");
+        assert!(xml.contains(r#"unit="normalized" value="0.250000""#));
+        assert!(xml.contains(r#"<Band type="highPass" order="2">"#));
+        assert!(xml.contains(r#"unit="hertz" value="80.000000""#));
+        assert!(xml.contains(r#"unit="decibel" value="-2.000000""#));
+        assert!(xml.contains(r#"<File path="audio/Voix.wav"/>"#));
+    }
+
+    #[test]
+    fn the_automation_is_in_beats_and_aims_at_the_fader_of_its_track() {
+        let xml = project_xml(&[track("a"), track("b")], 90.0, false);
+        // Ten seconds at 90 beats a minute are fifteen beats; +1.5 dB on −6 dB.
+        let point = format!(
+            r#"<RealPoint time="15.000000" value="{:.6}" interpolation="linear"/>"#,
+            linear(-4.5)
+        );
+        assert_eq!(xml.matches(&point).count(), 2, "{xml}");
+        // Each lane of points names the volume of its own track.
+        for target in xml.split("<Target parameter=\"").skip(1) {
+            let id = &target[..target.find('"').unwrap()];
+            let declared = format!(r#"id="{id}" name="Volume""#);
+            assert_eq!(xml.matches(&declared).count(), 1, "{id}");
+        }
+        // The clip lasts 45 beats, and plays 30 seconds of sound.
+        assert_eq!(
+            xml.matches(r#"<Clip time="0.0" duration="45.000000000" contentTimeUnit="beats" playStart="0.0""#)
+                .count(),
+            4
+        );
+        assert!(xml.contains(r#"<Audio algorithm="raw" channels="1" duration="30.000000000" sampleRate="48000""#));
+    }
+
+    #[test]
+    fn every_identifier_is_declared_once() {
+        let xml = project_xml(&[track("a"), track("b"), track("c")], 120.0, true);
+        let mut ids: Vec<&str> = xml
+            .split(" id=\"")
+            .skip(1)
+            .map(|rest| &rest[..rest.find('"').unwrap()])
+            .collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count);
+    }
+
+    #[test]
+    fn names_cannot_break_the_file() {
+        let mut odd = track("a");
+        odd.name = "Rock & <Roll> \"live\"".to_string();
+        odd.source = PathBuf::from("/stems/R&B <1>.wav");
+        let xml = project_xml(&[odd.clone()], 120.0, true);
+        assert!(xml.contains("Rock &amp; &lt;Roll&gt; &quot;live&quot;"));
+        assert!(xml.contains(r#"path="/stems/R&amp;B &lt;1&gt;.wav" external="true""#));
+        // Two files of the same name in two folders do not land on each other in the archive.
+        let mut twin = odd.clone();
+        twin.source = PathBuf::from("/other/r&b <1>.wav");
+        assert_eq!(
+            archive_names(&[odd, twin]),
+            ["audio/R_B _1_.wav", "audio/r_b _1_ (2).wav"]
+        );
+    }
+}

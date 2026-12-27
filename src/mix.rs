@@ -1,0 +1,1518 @@
+//! The decisions: from the stems of a song to a fader, a pan, filters and fader moves for each.
+//!
+//! Everything is measured on the whole song before anything is decided, which is what working
+//! offline buys. The order is that of a mixer who starts from nothing: clean the bottom of each
+//! track, set the balance, make room for the voice where another track covers it, set the balance
+//! again, then ride the voice against what plays behind it, and spread the tracks left and right.
+//!
+//! Nothing here judges whether the result sounds good. The rules bring a mix to a balanced
+//! starting point by the measures of the literature; the figures they aim at are in [`Rules`].
+
+use crate::dawproject::{Band, HIGH_PASS_Q};
+use crate::filters::{Biquad, Coeffs};
+use crate::loudness::{self, lufs, Measure};
+use crate::roles::Role;
+use crate::spectrum::{self, db, BANDS};
+use crate::wav::{self, Audio, WavError};
+use std::path::{Path, PathBuf};
+
+/// Which tracks get fader moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ride {
+    None,
+    /// The lead vocal, held against what plays behind it.
+    Lead,
+    /// The lead vocal, and every other track evened out a little around its own level.
+    All,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub ride: Ride,
+    pub filters: bool,
+    pub masking: bool,
+    pub pan: bool,
+    /// Where the highest peak of the mix is put, in dBFS.
+    pub peak_db: f64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            ride: Ride::Lead,
+            filters: true,
+            masking: true,
+            pan: true,
+            peak_db: -6.0,
+        }
+    }
+}
+
+/// The figures the decisions aim at, and where each comes from. Those marked as a choice have no
+/// published figure behind them.
+pub struct Rules;
+
+impl Rules {
+    /// Loudness of the lead vocal against the sum of everything else, in LU. "On average the
+    /// vocals are equally loud to the sum of all other tracks" (Pestana and Reiss, "Intelligent
+    /// audio production strategies informed by best practices", AES 53rd conference, 2014);
+    /// De Man, Leonard, King and Reiss measured −2.7 ± 1.6 LU against the whole mix on 64 mixes
+    /// by engineers ("An analysis and evaluation of audio features for multitrack music
+    /// mixtures", ISMIR 2014), which is +0.6 LU against the rest.
+    pub const LEAD_OVER_BACKING: f64 = 0.0;
+
+    /// Loudness of a track of each role against the average track, in LU. The lead is set apart,
+    /// by [`Self::LEAD_OVER_BACKING`].
+    ///
+    /// The start is equal loudness, which listeners rated close to a manual balance (Mansbridge,
+    /// Finn and Reiss, "Implementation and evaluation of autonomous multi-track fader control",
+    /// AES 132, 2012). The offsets are the mean differences of the ISMIR 2014 study: bass −9.5 LU
+    /// against the mix, kick −13.2, snare −16.8, rest of the drums −12.7, for an average of −11.
+    /// That study found them not significantly different from one another, with spreads of 3.5
+    /// to 6 LU between engineers: they are a place to start from. Backing vocals are a choice.
+    pub fn offset(role: Role) -> f64 {
+        match role {
+            Role::Bass => 1.5,
+            Role::Kick => -2.0,
+            Role::Snare => -6.0,
+            Role::Drums => -1.5,
+            Role::Backing => -3.0,
+            Role::Lead | Role::Guitar | Role::Keys | Role::Other => 0.0,
+        }
+    }
+
+    /// What each track of a role loses when there are `count` of them, in LU: a role played by
+    /// four tracks is louder than by one, but not four times. A choice.
+    pub fn shared(count: usize) -> f64 {
+        -5.0 * (count.max(1) as f64).log10()
+    }
+
+    /// Whether a role may get a high-pass filter. "100 Hz, 12 dB per octave, on every track
+    /// except bass and kick" is the rule of De Man and Reiss ("A knowledge-engineered autonomous
+    /// mixing system", AES 135, 2013); Pestana and Reiss found no ground for filtering everything
+    /// alike, so the corner here goes under what each track holds, and 100 Hz is only its
+    /// ceiling.
+    pub fn filtered(role: Role) -> bool {
+        !matches!(role, Role::Kick | Role::Bass)
+    }
+
+    /// The highest corner a high-pass filter may take, in hertz.
+    pub const HIGHEST_CORNER: f64 = 100.0;
+    /// The corner of a voice is at least this, in hertz: the lowest note of a bass singer is at
+    /// 82 Hz, and what a vocal microphone picks up under it is rumble and breath. A choice.
+    pub const UNDER_THE_VOICE: f64 = 80.0;
+    /// Share of the energy of a track a high-pass filter may sit above. A choice.
+    pub const LOW_SHARE: f64 = 0.003;
+    /// No filter is worth putting in under this corner, in hertz. A choice.
+    pub const LOWEST_CORNER: f64 = 30.0;
+
+    /// Band in which the lead vocal is protected from the others, in hertz. That the vocal is
+    /// protected from masking is a rule of Pestana and Reiss; the band is a choice.
+    pub const VOICE_BAND: (f64, f64) = (300.0, 5_000.0);
+    /// Band in which the kick drum is protected from the bass. A choice, after common practice.
+    pub const KICK_BAND: (f64, f64) = (40.0, 160.0);
+    /// A track is taken to cover the protected one in a band when it comes within this many
+    /// decibels of it there, while both play. A choice.
+    pub const MASKING_MARGIN: f64 = -6.0;
+    /// Deepest cut made against masking, in decibels: the 3 dB of the rule-based system of
+    /// De Man and Reiss.
+    pub const DEEPEST_CUT: f64 = 3.0;
+    /// Width of these cuts: the Q of 2 of Hafezi and Reiss ("Autonomous multitrack equalization
+    /// based on masking reduction", JAES, 2015).
+    pub const CUT_Q: f64 = 2.0;
+
+    /// How far the fader of the lead vocal may move either way, in decibels. Vocals are "kept at
+    /// a constant loudness differential to the backing elements" (Pestana and Reiss), who found
+    /// no published figure for how fast or how far; ±3 dB is what the corrections by segment of
+    /// Ward, Reiss and Athwal stayed within (AES 133, 2012).
+    pub const LEAD_RIDE: f64 = 3.0;
+    /// Share of the wandering of the vocal against its backing that the ride takes back. A choice.
+    pub const LEAD_RIDE_SHARE: f64 = 0.7;
+    /// The same for the other tracks, around their own level. Choices.
+    pub const OTHER_RIDE: f64 = 1.5;
+    pub const OTHER_RIDE_SHARE: f64 = 0.4;
+    /// Seconds of sound the loudness is read over for the rides: the short-term loudness of
+    /// EBU R 128, as in the fader control of Mansbridge, Finn and Reiss.
+    pub const RIDE_WINDOW: f64 = 3.0;
+
+    /// Tracks whose weight sits under this frequency stay in the middle, in hertz (Perez-Gonzalez
+    /// and Reiss, DAFx-07; Mansbridge, Finn and Reiss, AES 133, 2012).
+    pub const CENTRE_BELOW: f64 = 200.0;
+
+    /// How far from the middle a role is put, 0 to 1. Zero keeps it there: kick, snare, bass and
+    /// lead vocal are "the back-bone" of a mix and stay in the middle (Pestana and Reiss). The
+    /// widths of the others are a choice.
+    pub fn width(role: Role) -> f64 {
+        match role {
+            Role::Lead | Role::Kick | Role::Snare | Role::Bass => 0.0,
+            Role::Drums => 0.35,
+            Role::Guitar => 0.6,
+            Role::Keys | Role::Backing => 0.5,
+            Role::Other => 0.4,
+        }
+    }
+}
+
+/// A stem, as found on disk.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub name: String,
+    pub path: PathBuf,
+    pub role: Role,
+}
+
+/// What can stop the work before it starts.
+#[derive(Debug)]
+pub enum MixError {
+    NoTracks,
+    /// Every file is silent.
+    Silence,
+    File(PathBuf, WavError),
+    /// The rate of this file and that of the first one.
+    Rates(PathBuf, u32, u32),
+}
+
+/// A remark for the person who mixes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Remark {
+    /// Nothing but silence in the file: left out of the mix.
+    Silent,
+    /// The file reaches full scale: it may have been clipped before it got here.
+    FullScale,
+    /// The role was guessed from the sound and not read from the name.
+    Guessed,
+    /// The file is this many seconds shorter than the longest.
+    Shorter(f64),
+    /// The fader would have gone above what a mixer has (+6 dB), and stops there.
+    FaderAtTop,
+}
+
+/// What was measured on a track and decided for it.
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub name: String,
+    pub path: PathBuf,
+    pub role: Role,
+    pub channels: usize,
+    pub rate: u32,
+    pub seconds: f64,
+    /// Loudness of the file as it is, played in the middle, in LUFS. `None` for silence.
+    pub loudness: Option<f64>,
+    /// Highest sample, in dBFS.
+    pub peak_db: f64,
+    /// Where the weight of the spectrum sits, in hertz.
+    pub centroid: f64,
+    pub volume_db: f64,
+    pub pan: f64,
+    pub bands: Vec<Band>,
+    pub ride: Vec<(f64, f64)>,
+    pub remarks: Vec<Remark>,
+    /// K-weighted power in each tenth of a second, filters in, fader at zero.
+    power: Vec<f64>,
+    /// The same by band.
+    spectrum: Vec<[f32; BANDS]>,
+}
+
+/// How the mix measures, before and after.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Figures {
+    /// Integrated loudness of the mix, in LUFS.
+    pub loudness: f64,
+    /// Highest sample of the mix, in dBFS.
+    pub peak_db: f64,
+    /// Loudness of the lead vocal against the rest, in LU, and how much it wanders (the spread
+    /// that holds two thirds of the time). `None` without a lead vocal.
+    pub lead: Option<(f64, f64)>,
+    /// Loudness of the left channel against the right one, in LU.
+    pub left_over_right: f64,
+    /// How much the other tracks cover the voice where it lives: their level against it in the
+    /// worst band, in decibels, for the worst track. `None` without a lead vocal.
+    pub covered: Option<f64>,
+}
+
+pub struct Mix {
+    pub tracks: Vec<Track>,
+    pub rate: u32,
+    pub seconds: f64,
+    /// The stems added as they are, brought to the loudness of the proposed mix.
+    pub before: Audio,
+    pub after: Audio,
+    pub was: Figures,
+    pub is: Figures,
+    /// What the stems add up to with every fader at zero: its peak in dBFS.
+    pub raw_peak_db: f64,
+}
+
+fn amplitude_db(value: f64) -> f64 {
+    20.0 * value.max(1e-9).log10()
+}
+
+fn gain(db: f64) -> f64 {
+    10f64.powf(db / 10.0)
+}
+
+fn half(db: f64) -> f64 {
+    (db * 2.0).round() / 2.0
+}
+
+/// The filters of a track, applied to one channel.
+fn filtered(channel: &[f32], bands: &[Band], rate: u32) -> Vec<f32> {
+    let mut filters: Vec<Biquad> = bands
+        .iter()
+        .map(|band| {
+            Biquad::new(match *band {
+                Band::HighPass { frequency } => Coeffs::high_pass(rate as f64, frequency, HIGH_PASS_Q),
+                Band::Bell { frequency, q, gain_db } => Coeffs::bell(rate as f64, frequency, q, gain_db),
+            })
+        })
+        .collect();
+    channel
+        .iter()
+        .map(|&x| filters.iter_mut().fold(x as f64, |x, filter| filter.process(x)) as f32)
+        .collect()
+}
+
+/// A file as the mixer hears it with the pan in the middle: a mono file plays in both speakers.
+fn as_heard(audio: &Audio, bands: &[Band]) -> Vec<Vec<f32>> {
+    let mut channels: Vec<Vec<f32>> = audio
+        .channels
+        .iter()
+        .map(|channel| filtered(channel, bands, audio.rate))
+        .collect();
+    if channels.len() == 1 {
+        channels.push(channels[0].clone());
+    }
+    channels
+}
+
+fn load(source: &Path) -> Result<Audio, MixError> {
+    wav::read(source).map_err(|error| MixError::File(source.to_path_buf(), error))
+}
+
+/// Runs `work` on every item, on as many threads as the machine has cores, and keeps the order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(2, |count| count.get())
+        .min(items.len().max(1));
+    let mut results: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots = std::sync::Mutex::new(&mut results);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(index) else { break };
+                let result = work(item);
+                slots.lock().expect("no thread panics while it holds the results")[index] = Some(result);
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| result.expect("every item was worked on"))
+        .collect()
+}
+
+/// The corner of the high-pass filter a track can take without losing anything: under the
+/// lowest band that holds some of its energy, and no higher than its role allows.
+fn corner(total: &[f64; BANDS], role: Role) -> Option<f64> {
+    let energy: f64 = total.iter().sum();
+    if energy <= 0.0 || !Rules::filtered(role) {
+        return None;
+    }
+    let mut below = 0.0;
+    let mut first = BANDS - 1;
+    for (band, &power) in total.iter().enumerate() {
+        below += power;
+        if below > energy * Rules::LOW_SHARE {
+            first = band;
+            break;
+        }
+    }
+    // The lower edge of that band, and a third of an octave of margin under it, where the
+    // filter is already 3 dB down.
+    let mut frequency = (spectrum::centre(first) * 2f64.powf(-0.5)).min(Rules::HIGHEST_CORNER);
+    if matches!(role, Role::Lead | Role::Backing) {
+        // Whatever a microphone picked up under the lowest note a voice sings is not the voice.
+        frequency = frequency.max(Rules::UNDER_THE_VOICE);
+    }
+    let rounded = if frequency < 100.0 {
+        (frequency / 5.0).round() * 5.0
+    } else {
+        (frequency / 10.0).round() * 10.0
+    };
+    (rounded >= Rules::LOWEST_CORNER).then_some(rounded)
+}
+
+fn totals(spectrum: &[[f32; BANDS]]) -> [f64; BANDS] {
+    let mut total = [0.0; BANDS];
+    for frame in spectrum {
+        for (sum, &power) in total.iter_mut().zip(frame) {
+            *sum += power as f64;
+        }
+    }
+    total
+}
+
+fn centroid(total: &[f64; BANDS]) -> f64 {
+    let energy: f64 = total.iter().sum();
+    if energy <= 0.0 {
+        return 0.0;
+    }
+    let mean_log: f64 = total
+        .iter()
+        .enumerate()
+        .map(|(band, power)| power * spectrum::centre(band).ln())
+        .sum::<f64>()
+        / energy;
+    mean_log.exp()
+}
+
+/// A role for a track whose name says nothing, when its sound leaves little doubt: nearly all of
+/// it at the bottom is a bass, or a kick drum if it comes in short hits.
+fn guessed(total: &[f64; BANDS], power: &[f64]) -> Option<Role> {
+    let energy: f64 = total.iter().sum();
+    let low: f64 = total
+        .iter()
+        .enumerate()
+        .filter(|(band, _)| spectrum::centre(*band) < 180.0)
+        .map(|(_, p)| p)
+        .sum();
+    if energy <= 0.0 || low / energy < 0.75 {
+        return None;
+    }
+    let loudest = power.iter().copied().fold(0.0, f64::max);
+    let sounding = power.iter().filter(|&&p| p > loudest * 0.05).count() as f64;
+    let mean = power.iter().sum::<f64>() / power.len().max(1) as f64;
+    // Hits: the loudest tenth of a second far above the average, and most of the time near silence.
+    Some(if loudest > mean * 6.0 && sounding < power.len() as f64 * 0.4 {
+        Role::Kick
+    } else {
+        Role::Bass
+    })
+}
+
+/// First pass over a file: what it is, what it holds, and its high-pass filter.
+fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixError> {
+    let audio = load(&source.path)?;
+    let raw = as_heard(&audio, &[]);
+    let raw_spectrum = spectrum::bands(&raw, audio.rate);
+    let total = totals(&raw_spectrum);
+    let raw_power = loudness::weighted_power(&raw, audio.rate, Measure::TRACK);
+    let peak = audio
+        .channels
+        .iter()
+        .flatten()
+        .fold(0.0f32, |peak, x| peak.max(x.abs())) as f64;
+    let mut remarks = Vec::new();
+    let mut role = source.role;
+    if role == Role::Other {
+        if let Some(guess) = guessed(&total, &raw_power) {
+            role = guess;
+            remarks.push(Remark::Guessed);
+        }
+    }
+    let loudness = loudness::integrated(&raw_power, Measure::TRACK);
+    if loudness.is_none() {
+        remarks.push(Remark::Silent);
+    }
+    if peak >= 0.999 {
+        remarks.push(Remark::FullScale);
+    }
+    let mut bands = Vec::new();
+    if options.filters && loudness.is_some() {
+        if let Some(frequency) = corner(&total, role) {
+            bands.push(Band::HighPass { frequency });
+        }
+    }
+    let (power, spectrum) = if bands.is_empty() {
+        (raw_power, raw_spectrum)
+    } else {
+        let heard = as_heard(&audio, &bands);
+        (
+            loudness::weighted_power(&heard, audio.rate, Measure::TRACK),
+            spectrum::bands(&heard, audio.rate),
+        )
+    };
+    let track = Track {
+        name: source.name.clone(),
+        path: source.path.clone(),
+        role,
+        channels: audio.channels.len(),
+        rate: audio.rate,
+        seconds: audio.seconds(),
+        loudness,
+        peak_db: amplitude_db(peak),
+        centroid: centroid(&totals(&spectrum)),
+        volume_db: 0.0,
+        pan: 0.0,
+        bands,
+        ride: Vec::new(),
+        remarks,
+        power,
+        spectrum,
+    };
+    Ok((track, audio))
+}
+
+impl Track {
+    fn sounds(&self) -> bool {
+        self.loudness.is_some()
+    }
+
+    /// Loudness with the filters in and the fader at zero, in LUFS.
+    fn filtered_loudness(&self) -> f64 {
+        loudness::integrated(&self.power, Measure::TRACK).unwrap_or(loudness::ABSOLUTE_GATE)
+    }
+
+    /// Tenths of a second in which the track plays: within 20 LU of its own loudness.
+    fn playing(&self) -> Vec<bool> {
+        let floor = gain(self.filtered_loudness() + 0.691 - 20.0);
+        loudness::windows(&self.power, Measure::TRACK.tenths)
+            .into_iter()
+            .map(|power| power > floor)
+            .collect()
+    }
+}
+
+/// Sets every fader for the balance of [`Rules`]. The level of the whole is left for later.
+fn balance(tracks: &mut [Track]) {
+    let count = |role: Role| {
+        tracks
+            .iter()
+            .filter(|track| track.sounds() && track.role == role)
+            .count()
+    };
+    let counts: Vec<usize> = tracks.iter().map(|track| count(track.role)).collect();
+    for (track, count) in tracks.iter_mut().zip(counts) {
+        if track.sounds() {
+            track.volume_db = Rules::offset(track.role) + Rules::shared(count) - track.filtered_loudness();
+        }
+    }
+    // The lead vocal against the sum of the rest.
+    let power_of = |tracks: &[Track], lead: bool| -> f64 {
+        tracks
+            .iter()
+            .filter(|track| track.sounds() && (track.role == Role::Lead) == lead)
+            .map(|track| gain(track.filtered_loudness() + track.volume_db))
+            .sum()
+    };
+    let (lead, backing) = (power_of(tracks, true), power_of(tracks, false));
+    if lead > 0.0 && backing > 0.0 {
+        let correction = Rules::LEAD_OVER_BACKING - 10.0 * (lead / backing).log10();
+        for track in tracks.iter_mut().filter(|track| track.role == Role::Lead) {
+            track.volume_db += correction;
+        }
+    }
+}
+
+/// Level of `masker` against `protected` in each band, in decibels, over the time `protected`
+/// plays, with the faders where they are. `None` where the protected track has too little to be
+/// covered.
+fn covering(protected: &Track, masker: &Track, range: (f64, f64)) -> [Option<f64>; BANDS] {
+    let playing = protected.playing();
+    let (mut ours, mut theirs) = ([0.0f64; BANDS], [0.0f64; BANDS]);
+    for (frame, _) in playing.iter().enumerate().filter(|(_, playing)| **playing) {
+        for band in 0..BANDS {
+            ours[band] += protected.spectrum.get(frame).map_or(0.0, |bands| bands[band] as f64);
+            theirs[band] += masker.spectrum.get(frame).map_or(0.0, |bands| bands[band] as f64);
+        }
+    }
+    let in_range = |band: usize| (range.0..=range.1).contains(&spectrum::centre(band));
+    let strongest = (0..BANDS)
+        .filter(|&band| in_range(band))
+        .map(|band| ours[band])
+        .fold(0.0, f64::max);
+    let mut out = [None; BANDS];
+    for band in (0..BANDS).filter(|&band| in_range(band)) {
+        // Only where the protected track has something to say: within 12 dB of its strongest band.
+        if strongest > 0.0 && ours[band] > strongest * gain(-12.0) {
+            out[band] = Some(db(theirs[band] / ours[band]) + masker.volume_db - protected.volume_db);
+        }
+    }
+    out
+}
+
+/// The worst band of a masker against a protected track: its centre and by how much it covers.
+fn worst(protected: &Track, masker: &Track, range: (f64, f64)) -> Option<(f64, f64)> {
+    covering(protected, masker, range)
+        .iter()
+        .enumerate()
+        .filter_map(|(band, level)| level.map(|level| (spectrum::centre(band), level)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Cuts on the tracks that cover the lead vocal where it lives, and on the bass where it covers
+/// the kick drum. Returns whether anything was cut.
+fn make_room(tracks: &mut [Track]) -> bool {
+    let mut cuts: Vec<(usize, Band)> = Vec::new();
+    type Masks<'a> = &'a dyn Fn(Role) -> bool;
+    let pairs: [(Role, (f64, f64), Masks); 2] = [
+        (Role::Lead, Rules::VOICE_BAND, &|role| {
+            !matches!(role, Role::Lead | Role::Kick | Role::Bass)
+        }),
+        (Role::Kick, Rules::KICK_BAND, &|role| role == Role::Bass),
+    ];
+    for (role, range, masks) in pairs {
+        for protected in tracks.iter().filter(|track| track.sounds() && track.role == role) {
+            for (index, masker) in tracks.iter().enumerate() {
+                if !masker.sounds() || !masks(masker.role) {
+                    continue;
+                }
+                let Some((frequency, level)) = worst(protected, masker, range) else {
+                    continue;
+                };
+                // Half of what goes over the margin is taken off: the rest is the arrangement.
+                let cut = half(((level - Rules::MASKING_MARGIN) * 0.5).min(Rules::DEEPEST_CUT));
+                if cut >= 1.0 {
+                    let band = Band::Bell {
+                        frequency: frequency.round(),
+                        q: Rules::CUT_Q,
+                        gain_db: -cut,
+                    };
+                    // One cut for a protected role: the deepest, if there are two lead vocals.
+                    match cuts.iter_mut().find(|(at, old)| {
+                        *at == index
+                            && matches!(old, Band::Bell { frequency, .. } if (range.0..=range.1).contains(frequency))
+                    }) {
+                        Some((_, Band::Bell { gain_db, .. })) if *gain_db <= -cut => {}
+                        Some(old) => old.1 = band,
+                        None => cuts.push((index, band)),
+                    }
+                }
+            }
+        }
+    }
+    for (index, band) in &cuts {
+        tracks[*index].bands.push(*band);
+    }
+    !cuts.is_empty()
+}
+
+/// Reads again the tracks whose filters changed.
+fn measure_again(tracks: &mut [Track], changed: &[bool]) -> Result<(), MixError> {
+    let again: Vec<usize> = (0..tracks.len()).filter(|&index| changed[index]).collect();
+    let results = in_parallel(&again, |&index| {
+        let audio = load(&tracks[index].path)?;
+        let heard = as_heard(&audio, &tracks[index].bands);
+        Ok((
+            loudness::weighted_power(&heard, audio.rate, Measure::TRACK),
+            spectrum::bands(&heard, audio.rate),
+        ))
+    });
+    for (index, result) in again.into_iter().zip(results) {
+        let (power, spectrum) = result?;
+        tracks[index].power = power;
+        tracks[index].spectrum = spectrum;
+    }
+    Ok(())
+}
+
+/// Mean of `values` over a window of `tenths` centred on each tenth of a second.
+fn centred(values: &[f64], tenths: usize) -> Vec<f64> {
+    let half = tenths / 2;
+    let mut sums = vec![0.0; values.len() + 1];
+    for (n, value) in values.iter().enumerate() {
+        sums[n + 1] = sums[n] + value;
+    }
+    (0..values.len())
+        .map(|n| {
+            let (from, to) = (n.saturating_sub(half), (n + half + 1).min(values.len()));
+            (sums[to] - sums[from]) / (to - from) as f64
+        })
+        .collect()
+}
+
+fn median(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    (!values.is_empty()).then(|| values[values.len() / 2])
+}
+
+/// A curve given every tenth of a second, as few points joined by straight lines, on half
+/// decibels: a fader a person could have moved, and can move again.
+fn as_points(curve: &[f64]) -> Vec<(f64, f64)> {
+    fn keep(curve: &[f64], from: usize, to: usize, kept: &mut Vec<usize>) {
+        let (mut worst, mut at) = (0.0, from);
+        for n in from + 1..to {
+            let line = curve[from] + (curve[to] - curve[from]) * (n - from) as f64 / (to - from) as f64;
+            if (curve[n] - line).abs() > worst {
+                worst = (curve[n] - line).abs();
+                at = n;
+            }
+        }
+        if worst > 0.3 {
+            keep(curve, from, at, kept);
+            kept.push(at);
+            keep(curve, at, to, kept);
+        }
+    }
+    if curve.is_empty() {
+        return Vec::new();
+    }
+    let mut kept = vec![0];
+    keep(curve, 0, curve.len() - 1, &mut kept);
+    kept.push(curve.len() - 1);
+    kept.dedup();
+    let mut points: Vec<(f64, f64)> = kept
+        .into_iter()
+        .map(|n| (n as f64 * loudness::HOP, half(curve[n]) + 0.0))
+        .collect();
+    // Three points in a row at the same height: the middle one says nothing.
+    let mut n = 1;
+    while n + 1 < points.len() {
+        if points[n - 1].1 == points[n].1 && points[n].1 == points[n + 1].1 {
+            points.remove(n);
+        } else {
+            n += 1;
+        }
+    }
+    if points.iter().all(|point| point.1 == 0.0) {
+        points.clear();
+    }
+    points
+}
+
+/// The fader moves of a track from the level it should make up in each tenth of a second, where
+/// it plays. Where it does not, the fader travels to where the next phrase needs it.
+fn ride(wanted: &[Option<f64>], reach: f64) -> Vec<f64> {
+    let known: Vec<(usize, f64)> = wanted
+        .iter()
+        .enumerate()
+        .filter_map(|(n, value)| value.map(|value| (n, value.clamp(-reach, reach))))
+        .collect();
+    if known.is_empty() {
+        return vec![0.0; wanted.len()];
+    }
+    let mut curve = vec![0.0; wanted.len()];
+    let mut next = 0;
+    for (n, value) in curve.iter_mut().enumerate() {
+        while next < known.len() && known[next].0 < n {
+            next += 1;
+        }
+        *value = match (next.checked_sub(1).map(|before| known[before]), known.get(next)) {
+            (_, Some(&(at, value))) if at == n => value,
+            (Some((from, a)), Some(&(to, b))) => a + (b - a) * (n - from) as f64 / (to - from) as f64,
+            (Some((_, a)), None) => a,
+            (None, Some(&(_, b))) => b,
+            (None, None) => 0.0,
+        };
+    }
+    // A second of smoothing: a hand on a fader, not a compressor.
+    centred(&curve, 11)
+}
+
+/// Level of the lead vocals against the rest in each tenth of a second where they sing, in LU,
+/// read over [`Rules::RIDE_WINDOW`], with the faders and the rides where they are.
+fn lead_against_backing(tracks: &[Track], rides: &[Vec<f64>], length: usize) -> Vec<Option<f64>> {
+    let window = (Rules::RIDE_WINDOW / loudness::HOP) as usize;
+    let sum = |lead: bool| {
+        let mut power = vec![0.0; length];
+        for (track, ride) in tracks
+            .iter()
+            .zip(rides)
+            .filter(|(track, _)| track.sounds() && (track.role == Role::Lead) == lead)
+        {
+            for (n, slot) in power.iter_mut().enumerate() {
+                let moved = track.volume_db + ride.get(n).copied().unwrap_or(0.0);
+                *slot += track.power.get(n).copied().unwrap_or(0.0) * gain(moved);
+            }
+        }
+        power
+    };
+    let (lead, backing) = (sum(true), sum(false));
+    let singing = singing(tracks, length);
+    let (lead, backing) = (centred(&lead, window), centred(&backing, window));
+    let floor = gain(loudness::ABSOLUTE_GATE + 0.691);
+    (0..length)
+        .map(|n| (singing[n] && lead[n] > floor && backing[n] > floor).then(|| 10.0 * (lead[n] / backing[n]).log10()))
+        .collect()
+}
+
+/// Where the level of the vocal against its backing sits, and how much it wanders: the median,
+/// and half the width of what holds two thirds of the time.
+fn wander(ratio: &[Option<f64>]) -> Option<(f64, f64)> {
+    let mut values: Vec<f64> = ratio.iter().flatten().copied().collect();
+    values.sort_by(f64::total_cmp);
+    let at = |share: f64| values[((values.len() - 1) as f64 * share).round() as usize];
+    (!values.is_empty()).then(|| (at(0.5), (at(5.0 / 6.0) - at(1.0 / 6.0)) / 2.0))
+}
+
+fn rides(tracks: &[Track], options: &Options, length: usize) -> Vec<Vec<f64>> {
+    let mut rides = vec![vec![0.0; length]; tracks.len()];
+    if options.ride == Ride::None {
+        return rides;
+    }
+    let window = (Rules::RIDE_WINDOW / loudness::HOP) as usize;
+    if options.ride == Ride::All {
+        for (track, ride_of) in tracks
+            .iter()
+            .zip(rides.iter_mut())
+            .filter(|(track, _)| track.sounds() && track.role != Role::Lead)
+        {
+            let playing = track.playing();
+            let level: Vec<f64> = centred(&track.power, window).into_iter().map(lufs).collect();
+            let Some(usual) = median(
+                level
+                    .iter()
+                    .zip(&playing)
+                    .filter(|(_, p)| **p)
+                    .map(|(l, _)| *l)
+                    .collect(),
+            ) else {
+                continue;
+            };
+            let wanted: Vec<Option<f64>> = (0..length)
+                .map(|n| {
+                    playing
+                        .get(n)
+                        .copied()
+                        .unwrap_or(false)
+                        .then(|| Rules::OTHER_RIDE_SHARE * (usual - level[n]))
+                })
+                .collect();
+            *ride_of = ride(&wanted, Rules::OTHER_RIDE);
+        }
+    }
+    // The vocal last, against the backing as the other rides leave it.
+    let ratio = lead_against_backing(tracks, &rides, length);
+    if let Some((usual, _)) = wander(&ratio) {
+        let wanted: Vec<Option<f64>> = ratio
+            .iter()
+            .map(|ratio| ratio.map(|ratio| Rules::LEAD_RIDE_SHARE * (usual - ratio)))
+            .collect();
+        let curve = ride(&wanted, Rules::LEAD_RIDE);
+        for (track, ride_of) in tracks.iter().zip(rides.iter_mut()) {
+            if track.sounds() && track.role == Role::Lead {
+                *ride_of = curve.clone();
+            }
+        }
+    }
+    rides
+}
+
+/// Puts the tracks that can leave the middle left and right, role by role, the loudest first and
+/// each on the lighter side, so that the two sides weigh the same.
+fn spread(tracks: &mut [Track]) {
+    let (mut left, mut right) = (0.0, 0.0);
+    for role in Role::ALL {
+        let width = Rules::width(role);
+        let mut members: Vec<usize> = (0..tracks.len())
+            .filter(|&index| {
+                let track = &tracks[index];
+                track.sounds() && track.role == role && track.channels == 1 && track.centroid >= Rules::CENTRE_BELOW
+            })
+            .collect();
+        if width == 0.0 || members.is_empty() {
+            continue;
+        }
+        let weight = |track: &Track| gain(track.filtered_loudness() + track.volume_db);
+        members.sort_by(|&a, &b| weight(&tracks[b]).total_cmp(&weight(&tracks[a])));
+        // A track alone in its role does not go as far out as a pair.
+        let reach = if members.len() == 1 { width * 0.6 } else { width };
+        for (rank, index) in members.iter().copied().enumerate() {
+            // Each pair a little further in than the one before.
+            let position = reach * (1.0 - 0.25 * (rank / 2) as f64).max(0.4);
+            let position = (position * 20.0).round() / 20.0;
+            let weight = weight(&tracks[index]) * position;
+            if left <= right {
+                tracks[index].pan = -position;
+                left += weight;
+            } else {
+                tracks[index].pan = position;
+                right += weight;
+            }
+        }
+    }
+}
+
+/// Gains of a pan position on the left and on the right: the same power wherever the track is,
+/// and neither side touched in the middle.
+pub fn pan_gains(pan: f64) -> (f64, f64) {
+    let angle = (pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::FRAC_PI_4;
+    (
+        std::f64::consts::SQRT_2 * angle.cos(),
+        std::f64::consts::SQRT_2 * angle.sin(),
+    )
+}
+
+/// The fader of a track at every sample: its points joined by straight lines, in decibels.
+fn fader(track: &Track, frames: usize) -> Vec<f32> {
+    let per_second = track.rate as f64;
+    let mut out = Vec::with_capacity(frames);
+    let mut next = 0;
+    for n in 0..frames {
+        let time = n as f64 / per_second;
+        while next < track.ride.len() && track.ride[next].0 < time {
+            next += 1;
+        }
+        let moved = match (
+            next.checked_sub(1).map(|before| track.ride[before]),
+            track.ride.get(next),
+        ) {
+            (Some((from, a)), Some(&(to, b))) if to > from => a + (b - a) * (time - from) / (to - from),
+            (_, Some(&(_, b))) => b,
+            (Some((_, a)), None) => a,
+            (None, None) => 0.0,
+        };
+        out.push(10f64.powf((track.volume_db + moved) / 20.0) as f32);
+    }
+    out
+}
+
+fn add(mix: &mut [Vec<f32>], channels: &[Vec<f32>]) {
+    for (sum, channel) in mix.iter_mut().zip(channels) {
+        for (sum, x) in sum.iter_mut().zip(channel) {
+            *sum += x;
+        }
+    }
+}
+
+/// A track as it leaves the mixer: filters, fader and its moves, pan.
+fn rendered(track: &Track, audio: &Audio) -> Vec<Vec<f32>> {
+    let mut channels = as_heard(audio, &track.bands);
+    let fader = fader(track, audio.frames());
+    let (left, right) = pan_gains(track.pan);
+    for (channel, side) in channels.iter_mut().zip([left, right]) {
+        for (x, level) in channel.iter_mut().zip(&fader) {
+            *x *= level * side as f32;
+        }
+    }
+    channels
+}
+
+fn peak_of(channels: &[Vec<f32>]) -> f64 {
+    channels.iter().flatten().fold(0.0f32, |peak, x| peak.max(x.abs())) as f64
+}
+
+/// Level of the vocal against the rest, both as sound, and how much it wanders: see [`wander`].
+/// This is the measure the decisions answer to. [`lead_against_backing`] works it out ahead from
+/// the power of each track, as if tracks simply added up, which two microphones on one
+/// instrument do not.
+fn heard(lead: &[Vec<f32>], rest: &[Vec<f32>], singing: &[bool], rate: u32) -> Option<(f64, f64)> {
+    let window = (Rules::RIDE_WINDOW / loudness::HOP) as usize;
+    let level = |sound: &[Vec<f32>]| centred(&loudness::weighted_power(sound, rate, Measure::TRACK), window);
+    let (lead, rest) = (level(lead), level(rest));
+    let floor = gain(loudness::ABSOLUTE_GATE + 0.691);
+    let ratio: Vec<Option<f64>> = (0..lead.len())
+        .map(|n| {
+            (singing.get(n).copied().unwrap_or(false) && lead[n] > floor && rest[n] > floor)
+                .then(|| 10.0 * (lead[n] / rest[n]).log10())
+        })
+        .collect();
+    wander(&ratio)
+}
+
+/// Tenths of a second in which a lead vocal sings.
+fn singing(tracks: &[Track], length: usize) -> Vec<bool> {
+    let mut any = vec![false; length];
+    for track in tracks.iter().filter(|track| track.sounds() && track.role == Role::Lead) {
+        for (slot, playing) in any.iter_mut().zip(track.playing()) {
+            *slot |= playing;
+        }
+    }
+    any
+}
+
+fn summed(lead: &[Vec<f32>], rest: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    lead.iter()
+        .zip(rest)
+        .map(|(lead, rest)| lead.iter().zip(rest).map(|(a, b)| a + b).collect())
+        .collect()
+}
+
+fn figures(tracks: &[Track], mix: &[Vec<f32>], rate: u32, lead: Option<(f64, f64)>) -> Figures {
+    let side = |channel: &Vec<f32>| {
+        loudness::integrated(
+            &loudness::weighted_power(std::slice::from_ref(channel), rate, Measure::PROGRAMME),
+            Measure::PROGRAMME,
+        )
+    };
+    let covered = tracks
+        .iter()
+        .filter(|track| track.sounds() && track.role == Role::Lead)
+        .flat_map(|lead| {
+            tracks
+                .iter()
+                .filter(|track| track.sounds() && !matches!(track.role, Role::Lead | Role::Kick | Role::Bass))
+                .filter_map(|masker| worst(lead, masker, Rules::VOICE_BAND).map(|(_, level)| level))
+        })
+        .max_by(f64::total_cmp);
+    Figures {
+        loudness: loudness::integrated(
+            &loudness::weighted_power(mix, rate, Measure::PROGRAMME),
+            Measure::PROGRAMME,
+        )
+        .unwrap_or(loudness::ABSOLUTE_GATE),
+        peak_db: amplitude_db(peak_of(mix)),
+        lead,
+        left_over_right: match (side(&mix[0]), side(&mix[1])) {
+            (Some(left), Some(right)) => left - right,
+            _ => 0.0,
+        },
+        covered,
+    }
+}
+
+/// The points of a ride read every tenth of a second.
+#[cfg(test)]
+fn sampled(points: &[(f64, f64)], length: usize) -> Vec<f64> {
+    let mut next = 0;
+    (0..length)
+        .map(|n| {
+            let time = n as f64 * loudness::HOP;
+            while next < points.len() && points[next].0 < time {
+                next += 1;
+            }
+            match (next.checked_sub(1).map(|before| points[before]), points.get(next)) {
+                (Some((from, a)), Some(&(to, b))) if to > from => a + (b - a) * (time - from) / (to - from),
+                (_, Some(&(_, b))) => b,
+                (Some((_, a)), None) => a,
+                (None, None) => 0.0,
+            }
+        })
+        .collect()
+}
+
+/// Reads the stems and proposes a mix of them.
+pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
+    if sources.is_empty() {
+        return Err(MixError::NoTracks);
+    }
+    // First pass: every file is read and measured, and the stems are added as they are, the
+    // lead vocals apart from the rest.
+    let mut tracks = Vec::new();
+    let (mut raw_lead, mut raw_rest) = (vec![Vec::new(); 2], vec![Vec::new(); 2]);
+    let mut rate = 0;
+    for chunk in sources.chunks(std::thread::available_parallelism().map_or(2, |count| count.get())) {
+        for result in in_parallel(chunk, |source| measured(source, options)) {
+            let (track, audio) = result?;
+            if rate == 0 {
+                rate = track.rate;
+            } else if track.rate != rate {
+                return Err(MixError::Rates(track.path, track.rate, rate));
+            }
+            let heard = as_heard(&audio, &[]);
+            for channel in raw_lead.iter_mut().chain(raw_rest.iter_mut()) {
+                if channel.len() < heard[0].len() {
+                    channel.resize(heard[0].len(), 0.0);
+                }
+            }
+            add(
+                if track.role == Role::Lead {
+                    &mut raw_lead
+                } else {
+                    &mut raw_rest
+                },
+                &heard,
+            );
+            tracks.push(track);
+        }
+    }
+    let frames = raw_rest[0].len();
+    let seconds = frames as f64 / rate as f64;
+    let length = frames / (rate as f64 * loudness::HOP).round() as usize;
+    for track in tracks.iter_mut() {
+        if seconds - track.seconds > 0.5 {
+            track.remarks.push(Remark::Shorter(seconds - track.seconds));
+        }
+    }
+    if !tracks.iter().any(Track::sounds) {
+        return Err(MixError::Silence);
+    }
+    let sung = singing(&tracks, length);
+    let mut raw = summed(&raw_lead, &raw_rest);
+    let was = figures(&tracks, &raw, rate, heard(&raw_lead, &raw_rest, &sung, rate));
+    drop((raw_lead, raw_rest));
+    let raw_peak_db = was.peak_db;
+
+    // The balance, room for the voice and for the kick drum, and the balance again with the
+    // cuts in.
+    balance(&mut tracks);
+    if options.masking {
+        let before: Vec<usize> = tracks.iter().map(|track| track.bands.len()).collect();
+        if make_room(&mut tracks) {
+            let changed: Vec<bool> = tracks
+                .iter()
+                .zip(before)
+                .map(|(track, before)| track.bands.len() != before)
+                .collect();
+            measure_again(&mut tracks, &changed)?;
+            balance(&mut tracks);
+        }
+    }
+
+    // The rides. Those of the other tracks must leave each as loud as it was on the whole, or
+    // they would undo the balance.
+    let mut curves = rides(&tracks, options, length);
+    for (track, curve) in tracks
+        .iter()
+        .zip(curves.iter_mut())
+        .filter(|(track, _)| track.sounds() && track.role != Role::Lead)
+    {
+        let playing = track.playing();
+        let (mut with, mut without) = (0.0, 0.0);
+        for (n, power) in track
+            .power
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| playing.get(*n).copied().unwrap_or(false))
+        {
+            with += power * gain(curve.get(n).copied().unwrap_or(0.0));
+            without += power;
+        }
+        let drift = if without > 0.0 {
+            10.0 * (with / without).log10()
+        } else {
+            0.0
+        };
+        for value in curve.iter_mut() {
+            *value -= drift;
+        }
+    }
+    // The vocal is then put where it belongs against what plays behind it while it sings: the
+    // loudness of the whole track would let a loud chorus decide for the verses.
+    if let Some((usual, _)) = wander(&lead_against_backing(&tracks, &curves, length)) {
+        for track in tracks
+            .iter_mut()
+            .filter(|track| track.sounds() && track.role == Role::Lead)
+        {
+            track.volume_db += Rules::LEAD_OVER_BACKING - usual;
+        }
+    }
+    for (track, curve) in tracks.iter_mut().zip(&curves) {
+        if track.sounds() {
+            track.ride = as_points(curve);
+        }
+    }
+
+    if options.pan {
+        spread(&mut tracks);
+    }
+
+    // The mix is rendered once, the lead vocals apart from the rest. What is heard then has the
+    // last word on where the vocal sits; and every fader moves by the same amount, on half
+    // decibels, to put the peak of the whole where it was asked.
+    for track in tracks.iter_mut() {
+        track.volume_db = half(track.volume_db);
+    }
+    let (mut lead, mut rest) = (vec![vec![0.0f32; frames]; 2], vec![vec![0.0f32; frames]; 2]);
+    {
+        let sounding: Vec<&Track> = tracks.iter().filter(|track| track.sounds()).collect();
+        for chunk in sounding.chunks(std::thread::available_parallelism().map_or(2, |count| count.get())) {
+            let results = in_parallel(chunk, |track| load(&track.path).map(|audio| rendered(track, &audio)));
+            for (track, result) in chunk.iter().zip(results) {
+                add(if track.role == Role::Lead { &mut lead } else { &mut rest }, &result?);
+            }
+        }
+    }
+    if let Some((usual, _)) = heard(&lead, &rest, &sung, rate) {
+        let correction = half(Rules::LEAD_OVER_BACKING - usual);
+        for track in tracks
+            .iter_mut()
+            .filter(|track| track.sounds() && track.role == Role::Lead)
+        {
+            track.volume_db += correction;
+        }
+        let factor = 10f64.powf(correction / 20.0) as f32;
+        for x in lead.iter_mut().flatten() {
+            *x *= factor;
+        }
+    }
+    let mut trim = half(options.peak_db - amplitude_db(peak_of(&summed(&lead, &rest))));
+    let highest = tracks
+        .iter()
+        .filter(|track| track.sounds())
+        .map(|track| track.volume_db + track.ride.iter().map(|point| point.1).fold(0.0, f64::max))
+        .fold(f64::NEG_INFINITY, f64::max);
+    if highest + trim > 6.0 {
+        trim = half(6.0 - highest - 0.25);
+        if let Some(track) = tracks
+            .iter_mut()
+            .filter(|track| track.sounds())
+            .max_by(|a, b| a.volume_db.total_cmp(&b.volume_db))
+        {
+            track.remarks.push(Remark::FaderAtTop);
+        }
+    }
+    for track in tracks.iter_mut().filter(|track| track.sounds()) {
+        track.volume_db += trim;
+    }
+    let factor = 10f64.powf(trim / 20.0) as f32;
+    for x in lead.iter_mut().chain(rest.iter_mut()).flatten() {
+        *x *= factor;
+    }
+    let after = summed(&lead, &rest);
+    let is = figures(&tracks, &after, rate, heard(&lead, &rest, &sung, rate));
+    drop((lead, rest));
+
+    // The stems as they were, at the loudness of the proposal: a fair comparison.
+    let matching = 10f64.powf((is.loudness - was.loudness) / 20.0);
+    let ceiling = 10f64.powf(-0.1 / 20.0) / peak_of(&raw).max(1e-9);
+    let factor = matching.min(ceiling) as f32;
+    for x in raw.iter_mut().flatten() {
+        *x *= factor;
+    }
+    Ok(Mix {
+        tracks,
+        rate,
+        seconds,
+        before: Audio { channels: raw, rate },
+        after: Audio { channels: after, rate },
+        was: Figures {
+            loudness: was.loudness + amplitude_db(factor as f64),
+            peak_db: was.peak_db + amplitude_db(factor as f64),
+            ..was
+        },
+        is,
+        raw_peak_db,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo;
+    use crate::roles;
+
+    /// A folder of stems that is removed when the test ends.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("regie-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn add(&self, name: &str, audio: &Audio) -> Source {
+            let path = self.0.join(format!("{name}.wav"));
+            wav::write(&path, audio).unwrap();
+            Source {
+                name: name.to_string(),
+                path,
+                role: roles::from_name(name),
+            }
+        }
+
+        fn song(&self, seconds: f64) -> Vec<Source> {
+            demo::stems(seconds)
+                .iter()
+                .map(|(name, audio)| self.add(name, audio))
+                .collect()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tone(frequency: f64, level: f64, seconds: f64) -> Audio {
+        Audio {
+            channels: vec![(0..(seconds * 48_000.0) as usize)
+                .map(|n| (level * (std::f64::consts::TAU * frequency * n as f64 / 48_000.0).sin()) as f32)
+                .collect()],
+            rate: 48_000,
+        }
+    }
+
+    fn by_name<'a>(mix: &'a Mix, name: &str) -> &'a Track {
+        mix.tracks.iter().find(|track| track.name.contains(name)).unwrap()
+    }
+
+    #[test]
+    fn the_vocal_is_put_level_with_its_backing_and_wanders_less() {
+        let folder = Folder::new("vocal");
+        let mix = mix(&folder.song(24.0), &Options::default()).unwrap();
+        let (was, is) = (mix.was.lead.unwrap(), mix.is.lead.unwrap());
+        assert!(was.0 < -8.0, "the demo starts with a buried vocal: {was:?}");
+        // The fader is on half decibels, so the target is met to a quarter of one.
+        assert!((is.0 - Rules::LEAD_OVER_BACKING).abs() < 0.4, "{is:?}");
+        assert!(is.1 < was.1 * 0.6, "{was:?} {is:?}");
+    }
+
+    #[test]
+    fn the_figures_given_are_those_of_the_sound_that_is_written() {
+        // The decisions are taken on the power of each track, ten times a second, as if tracks
+        // simply added up. Here the vocal and the rest are rendered for real and measured.
+        let folder = Folder::new("sound");
+        let mix = mix(&folder.song(24.0), &Options::default()).unwrap();
+        let frames = mix.after.frames();
+        let (mut lead, mut rest, mut all) = (
+            vec![vec![0.0f32; frames]; 2],
+            vec![vec![0.0f32; frames]; 2],
+            vec![vec![0.0f32; frames]; 2],
+        );
+        for track in mix.tracks.iter().filter(|track| track.sounds()) {
+            let sound = rendered(track, &wav::read(&track.path).unwrap());
+            add(if track.role == Role::Lead { &mut lead } else { &mut rest }, &sound);
+            add(&mut all, &sound);
+        }
+        // The file written is the sum of the tracks as rendered.
+        for (written, summed) in mix.after.channels.iter().zip(&all) {
+            for (a, b) in written.iter().zip(summed) {
+                assert!((a - b).abs() < 1e-4);
+            }
+        }
+        let window = (Rules::RIDE_WINDOW / loudness::HOP) as usize;
+        let level = |sound: &[Vec<f32>]| centred(&loudness::weighted_power(sound, mix.rate, Measure::TRACK), window);
+        let (lead, rest) = (level(&lead), level(&rest));
+        let singing = by_name(&mix, "Voix").playing();
+        let ratio: Vec<Option<f64>> = (0..lead.len())
+            .map(|n| singing[n].then(|| 10.0 * (lead[n] / rest[n]).log10()))
+            .collect();
+        let (heard, spread) = wander(&ratio).unwrap();
+        let (said, said_spread) = mix.is.lead.unwrap();
+        assert!((heard - said).abs() < 0.5, "{heard} {said}");
+        assert!((spread - said_spread).abs() < 0.5, "{spread} {said_spread}");
+    }
+
+    #[test]
+    fn the_mix_peaks_where_asked_with_every_fader_within_reach_and_on_half_decibels() {
+        let folder = Folder::new("peak");
+        let options = Options {
+            peak_db: -9.0,
+            ..Options::default()
+        };
+        let mix = mix(&folder.song(18.0), &options).unwrap();
+        assert!((mix.is.peak_db + 9.0).abs() < 0.3, "{}", mix.is.peak_db);
+        assert!((amplitude_db(peak_of(&mix.after.channels)) - mix.is.peak_db).abs() < 1e-6);
+        let on_half = |db: f64| ((db * 2.0).round() - db * 2.0).abs() < 1e-9;
+        for track in &mix.tracks {
+            assert!(on_half(track.volume_db), "{}: {}", track.name, track.volume_db);
+            for &(time, moved) in &track.ride {
+                assert!(
+                    on_half(moved) && moved.abs() <= Rules::LEAD_RIDE && time >= 0.0,
+                    "{}: {moved}",
+                    track.name
+                );
+                assert!(track.volume_db + moved <= 6.0);
+            }
+            for band in &track.bands {
+                if let Band::Bell { gain_db, .. } = band {
+                    assert!(on_half(*gain_db) && (-Rules::DEEPEST_CUT..=-1.0).contains(gain_db));
+                }
+            }
+        }
+        // The comparison file is as loud as the proposal.
+        assert!((mix.was.loudness - mix.is.loudness).abs() < 0.1 || mix.was.peak_db > -0.2);
+    }
+
+    #[test]
+    fn the_backbone_stays_in_the_middle_and_the_two_sides_weigh_the_same() {
+        let folder = Folder::new("pan");
+        let mix = mix(&folder.song(18.0), &Options::default()).unwrap();
+        for name in ["Kick", "Snare", "Basse", "Voix", "Piano"] {
+            assert_eq!(by_name(&mix, name).pan, 0.0, "{name}");
+        }
+        let (one, other) = (by_name(&mix, "rythmique").pan, by_name(&mix, "solo").pan);
+        assert!(
+            one.abs() == Rules::width(Role::Guitar) && one == -other,
+            "{one} {other}"
+        );
+        assert!(by_name(&mix, "HiHat").pan != 0.0 && by_name(&mix, "Choeurs").pan != 0.0);
+        // Hit records keep their two sides within 0.8 dB of each other (Pestana and Reiss).
+        assert!(mix.is.left_over_right.abs() < 0.8, "{}", mix.is.left_over_right);
+    }
+
+    #[test]
+    fn room_is_made_for_the_vocal_where_a_track_covers_it() {
+        let folder = Folder::new("room");
+        let sources = folder.song(18.0);
+        let with = mix(&sources, &Options::default()).unwrap();
+        let without = mix(
+            &sources,
+            &Options {
+                masking: false,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let cuts = |mix: &Mix| {
+            mix.tracks
+                .iter()
+                .flat_map(|track| &track.bands)
+                .filter(|band| matches!(band, Band::Bell { .. }))
+                .count()
+        };
+        assert!(cuts(&with) >= 1 && cuts(&without) == 0);
+        assert!(with.is.covered.unwrap() < without.is.covered.unwrap() - 0.5);
+        // Never on the vocal itself, and only in the band it is protected in, or under the kick.
+        for track in &with.tracks {
+            for band in &track.bands {
+                if let Band::Bell { frequency, .. } = *band {
+                    assert!(track.role != Role::Lead && track.role != Role::Kick);
+                    let range = if track.role == Role::Bass {
+                        Rules::KICK_BAND
+                    } else {
+                        Rules::VOICE_BAND
+                    };
+                    assert!((range.0..=range.1).contains(&frequency), "{}: {frequency}", track.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn everything_can_be_switched_off_and_then_only_the_faders_move() {
+        let folder = Folder::new("off");
+        let options = Options {
+            ride: Ride::None,
+            filters: false,
+            masking: false,
+            pan: false,
+            peak_db: -6.0,
+        };
+        let mix = mix(&folder.song(18.0), &options).unwrap();
+        for track in &mix.tracks {
+            assert!(
+                track.bands.is_empty() && track.ride.is_empty() && track.pan == 0.0,
+                "{}",
+                track.name
+            );
+        }
+        assert!((mix.is.lead.unwrap().0 - Rules::LEAD_OVER_BACKING).abs() < 0.4);
+    }
+
+    #[test]
+    fn riding_every_track_leaves_each_as_loud_as_it_was() {
+        let folder = Folder::new("all");
+        let sources = folder.song(24.0);
+        let lead_only = mix(&sources, &Options::default()).unwrap();
+        let all = mix(
+            &sources,
+            &Options {
+                ride: Ride::All,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            all.tracks.iter().filter(|track| !track.ride.is_empty()).count()
+                >= lead_only.tracks.iter().filter(|track| !track.ride.is_empty()).count()
+        );
+        for (one, other) in lead_only
+            .tracks
+            .iter()
+            .zip(&all.tracks)
+            .filter(|(track, _)| track.role != Role::Lead)
+        {
+            assert!(other.ride.iter().all(|point| point.1.abs() <= Rules::OTHER_RIDE + 0.5));
+            // The trim of the whole may differ by a step; the balance between tracks may not.
+            let reference = lead_only.tracks[0].volume_db - all.tracks[0].volume_db;
+            assert!(
+                (one.volume_db - other.volume_db - reference).abs() <= 0.5,
+                "{}",
+                one.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_filter_goes_under_what_a_track_holds_and_never_above_100_hz() {
+        let holding = |from: f64| {
+            let mut total = [0.0; BANDS];
+            for (band, power) in total.iter_mut().enumerate() {
+                if spectrum::centre(band) >= from {
+                    *power = 1.0;
+                }
+            }
+            total
+        };
+        assert_eq!(corner(&holding(400.0), Role::Guitar), Some(100.0));
+        // Content from 80 Hz up: the corner is under it.
+        let low = corner(&holding(78.0), Role::Keys).unwrap();
+        assert!((50.0..=65.0).contains(&low), "{low}");
+        // Content down to the bottom: nothing to take off.
+        assert_eq!(corner(&holding(20.0), Role::Other), None);
+        // Never on the bass or the kick drum, and a voice is cleaned under its lowest note.
+        assert_eq!(corner(&holding(400.0), Role::Bass), None);
+        assert_eq!(corner(&holding(400.0), Role::Kick), None);
+        assert_eq!(corner(&holding(20.0), Role::Lead), Some(80.0));
+    }
+
+    #[test]
+    fn a_ride_is_a_few_points_on_half_decibels_that_follow_the_curve() {
+        assert!(as_points(&[0.1; 200]).is_empty());
+        let curve: Vec<f64> = (0..300).map(|n| 2.4 * (n as f64 / 50.0).sin()).collect();
+        let points = as_points(&curve);
+        assert!(points.len() > 4 && points.len() < 40, "{}", points.len());
+        let back = sampled(&points, curve.len());
+        for (wanted, got) in curve.iter().zip(&back) {
+            assert!((wanted - got).abs() < 0.6, "{wanted} {got}");
+        }
+        assert_eq!(points.first().unwrap().0, 0.0);
+        assert!((points.last().unwrap().0 - 29.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn between_two_phrases_the_fader_travels_to_where_the_next_one_needs_it() {
+        let mut wanted = vec![None; 100];
+        for slot in &mut wanted[10..30] {
+            *slot = Some(2.0);
+        }
+        for slot in &mut wanted[70..90] {
+            *slot = Some(-8.0);
+        }
+        let curve = ride(&wanted, 3.0);
+        assert!((curve[0] - 2.0).abs() < 1e-9 && (curve[20] - 2.0).abs() < 1e-9);
+        assert!((curve[50] + 0.5).abs() < 0.3, "{}", curve[50]);
+        assert!((curve[80] + 3.0).abs() < 1e-9 && (curve[99] + 3.0).abs() < 1e-9);
+        assert!(curve.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.3));
+    }
+
+    #[test]
+    fn the_pan_keeps_the_power_and_leaves_the_middle_alone() {
+        assert!((pan_gains(0.0).0 - 1.0).abs() < 1e-12 && (pan_gains(0.0).1 - 1.0).abs() < 1e-12);
+        for pan in [-1.0, -0.6, 0.3, 1.0] {
+            let (left, right) = pan_gains(pan);
+            assert!((left * left + right * right - 2.0).abs() < 1e-12);
+            assert_eq!(left > right, pan < 0.0);
+        }
+        assert!(pan_gains(1.0).0.abs() < 1e-12);
+    }
+
+    #[test]
+    fn what_cannot_be_mixed_is_said_and_what_is_odd_is_remarked() {
+        let folder = Folder::new("odd");
+        let mut sources = vec![
+            folder.add("Voix", &tone(440.0, 0.1, 6.0)),
+            folder.add("Guitare", &tone(660.0, 0.1, 4.0)),
+            folder.add("Audio 3", &tone(60.0, 0.2, 6.0)),
+            folder.add("Audio 4", &tone(440.0, 0.0, 6.0)),
+            folder.add("Piano", &tone(880.0, 1.0, 6.0)),
+        ];
+        let mixed = mix(&sources, &Options::default()).unwrap();
+        assert_eq!(by_name(&mixed, "Guitare").remarks, [Remark::Shorter(2.0)]);
+        assert_eq!(
+            (by_name(&mixed, "Audio 3").role, &by_name(&mixed, "Audio 3").remarks[..]),
+            (Role::Bass, &[Remark::Guessed][..])
+        );
+        assert_eq!(by_name(&mixed, "Audio 4").remarks, [Remark::Silent]);
+        assert!(by_name(&mixed, "Audio 4").loudness.is_none());
+        assert_eq!(by_name(&mixed, "Piano").remarks, [Remark::FullScale]);
+        assert!((mixed.seconds - 6.0).abs() < 1e-9);
+
+        let mut other_rate = tone(440.0, 0.1, 6.0);
+        other_rate.rate = 44_100;
+        sources.push(folder.add("Synth", &other_rate));
+        assert!(matches!(
+            mix(&sources, &Options::default()),
+            Err(MixError::Rates(_, 44_100, 48_000))
+        ));
+        assert!(matches!(mix(&[], &Options::default()), Err(MixError::NoTracks)));
+        let silent = [folder.add("Rien", &tone(440.0, 0.0, 2.0))];
+        assert!(matches!(mix(&silent, &Options::default()), Err(MixError::Silence)));
+        let missing = [Source {
+            name: "x".to_string(),
+            path: folder.0.join("absent.wav"),
+            role: Role::Other,
+        }];
+        assert!(matches!(
+            mix(&missing, &Options::default()),
+            Err(MixError::File(_, WavError::Unreadable(_)))
+        ));
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "regie"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Reads the stems of a song and proposes a mix: faders, pans, filters and volume automation, written as a DAWproject file"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+realfft = "3"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
