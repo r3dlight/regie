@@ -25,6 +25,7 @@ path = "src/gui/main.rs"
 required-features = ["gui"]
 
 [dependencies]
+miniz_oxide = "0.9"
 realfft = "3"
 eframe = { version = "0.31", optional = true, default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
 rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }

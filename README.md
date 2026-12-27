@@ -16,7 +16,7 @@ mixing, and leaves the taste to the person who mixes.
 
 Régie is new. What has been verified so far:
 
-- By the automated tests (56): the loudness measure against the test signal of EBU Tech 3341 and
+- By the automated tests (63): the loudness measure against the test signal of EBU Tech 3341 and
   the coefficients printed in ITU-R BS.1770, the filters, the reading of WAV files, the archive,
   the decisions on a synthetic song of nine tracks, the timing of vocals on synthetic syllables,
   and the sound through Tessiture, Épure and Relief with the state written for each.
@@ -78,6 +78,7 @@ regie --demo /tmp/trial && regie /tmp/trial
 | `--no-thin` | No cuts where several tracks pile up in the same band. |
 | `--no-depth` | Backing vocals and keys as bright as the rest. |
 | `--peak <dB>` | Where the highest peak of the mix is put, −6 dBFS by default. |
+| `--project <file>` | Mixes a project saved by the host again from scratch; see below. |
 | `--link` | Leaves the sound where it is: the project points at the files instead of holding a copy. |
 | `--lang fr\|en` | Language of the report. Default: that of the system. |
 
@@ -217,6 +218,25 @@ does that, and Régie does not write the state of plugins it cannot run.
 
 Tessiture only plays its corrections if the host runs at the sample rate of the file, and its
 state holds the whole take: a project grows by about the size of each vocal file.
+
+## Mixing a saved project again
+
+`regie --project song.dawproject` takes a project the host exported (in Bitwig Studio: File ›
+Export, DAWproject) and mixes it again from scratch, at the tempo of the project:
+
+- **Tracks that play and hold sound** are laid flat, one file each from the start of the song,
+  and mixed. Their devices, fader, pan and automation are replaced by what Régie decides.
+- **Muted tracks stay muted**, with everything they carry.
+- **Tracks of notes** cannot be heard here and are left as they are: bounce them to sound first.
+  One whose bounce plays beside it (a track named `^` and its name, as Bitwig names a bounce) is
+  muted, so that the two are not heard together.
+- **The devices of the master** are kept, switched off.
+- A track whose sound the host stretches, or loops, is left as it is, and the report says so.
+
+The result goes to a new folder beside the project (`song Régie mix`), with the flat stems, the
+two files to compare and the report. **Nothing is written over**: neither the project read, nor a
+result that is already there. Bitwig Studio does not export the state of its own devices (Sampler,
+Reverb…), only that of plugins: on the tracks left alone they come back with default settings.
 
 ## Limits
 

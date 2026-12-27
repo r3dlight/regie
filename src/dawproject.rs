@@ -102,7 +102,7 @@ pub fn preset_names(tracks: &[Track]) -> Vec<Vec<String>> {
 }
 
 /// The fader of the format goes from silence to twice the level (+6 dB).
-fn linear(db: f64) -> f64 {
+pub fn linear(db: f64) -> f64 {
     10f64.powf(db / 20.0).clamp(0.0, 2.0)
 }
 
@@ -159,22 +159,187 @@ pub fn archive_names(tracks: &[Track]) -> Vec<String> {
     names
 }
 
-struct Ids(usize);
+/// Gives the identifiers of a project, each once.
+pub struct Ids {
+    prefix: &'static str,
+    count: usize,
+}
 
 impl Ids {
-    fn next(&mut self) -> String {
-        self.0 += 1;
-        format!("id{}", self.0)
+    /// Identifiers that start with `prefix`, which keeps them apart from those of another hand.
+    pub fn new(prefix: &'static str) -> Self {
+        Self { prefix, count: 0 }
+    }
+
+    // Not an iterator: it never ends.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> String {
+        self.count += 1;
+        format!("{}{}", self.prefix, self.count)
+    }
+}
+
+/// The plugins and the equaliser of a track, as the `Devices` of its channel; nothing if it has
+/// none. `presets` are the paths of the states of its plugins in the archive.
+pub fn devices_xml(x: &mut String, track: &Track, presets: &[String], ids: &mut Ids) {
+    if !track.bands.is_empty() || !track.plugins.is_empty() {
+        let _ = writeln!(x, "        <Devices>");
+    }
+    for (plugin, preset) in track.plugins.iter().zip(presets) {
+        let _ = writeln!(
+            x,
+            r#"          <ClapPlugin deviceID="{}" deviceName="{name}" deviceRole="audioFX" loaded="true" id="{}" name="{name}">"#,
+            escape(&plugin.id),
+            ids.next(),
+            name = escape(&plugin.name)
+        );
+        let _ = writeln!(
+            x,
+            r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
+            ids.next()
+        );
+        let _ = writeln!(x, r#"            <State path="{}"/>"#, escape(preset));
+        let _ = writeln!(x, "          </ClapPlugin>");
+    }
+    if !track.bands.is_empty() {
+        let _ = writeln!(
+            x,
+            r#"          <Equalizer deviceName="EQ" deviceRole="audioFX" loaded="true" id="{}" name="EQ">"#,
+            ids.next()
+        );
+        let _ = writeln!(
+            x,
+            r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
+            ids.next()
+        );
+        for band in &track.bands {
+            let (kind, frequency, q, gain) = match *band {
+                Band::HighPass { frequency } => ("highPass", frequency, HIGH_PASS_Q, None),
+                Band::Bell { frequency, q, gain_db } => ("bell", frequency, q, Some(gain_db)),
+                Band::Shelf {
+                    frequency,
+                    gain_db,
+                    high,
+                } => (
+                    if high { "highShelf" } else { "lowShelf" },
+                    frequency,
+                    HIGH_PASS_Q,
+                    Some(gain_db),
+                ),
+            };
+            let order = if gain.is_none() { r#" order="2""# } else { "" };
+            let _ = writeln!(x, r#"            <Band type="{kind}"{order}>"#);
+            let _ = writeln!(
+                x,
+                r#"              <Freq max="20000.000000" min="20.000000" unit="hertz" value="{frequency:.6}" id="{}" name="Freq"/>"#,
+                ids.next()
+            );
+            if let Some(gain) = gain {
+                let _ = writeln!(
+                    x,
+                    r#"              <Gain max="24.000000" min="-24.000000" unit="decibel" value="{gain:.6}" id="{}" name="Gain"/>"#,
+                    ids.next()
+                );
+            }
+            let _ = writeln!(
+                x,
+                r#"              <Q max="20.000000" min="0.100000" unit="linear" value="{q:.6}" id="{}" name="Q"/>"#,
+                ids.next()
+            );
+            let _ = writeln!(
+                x,
+                r#"              <Enabled value="true" id="{}" name="Enabled"/>"#,
+                ids.next()
+            );
+            let _ = writeln!(x, "            </Band>");
+        }
+        let _ = writeln!(x, "          </Equalizer>");
+    }
+    if !track.bands.is_empty() || !track.plugins.is_empty() {
+        let _ = writeln!(x, "        </Devices>");
+    }
+}
+
+/// What the lane of a track holds: its clip, cut in pieces if the track was, and the moves of
+/// its fader, which aim at the parameter `volume`. `file` is where the sound is, in the archive
+/// or, with `external`, on the disk.
+pub fn lane_xml(x: &mut String, track: &Track, file: &str, external: bool, volume: &str, bpm: f64, ids: &mut Ids) {
+    let beats = |seconds: f64| seconds * bpm / 60.0;
+    let _ = writeln!(x, r#"        <Clips id="{}">"#, ids.next());
+    // A clip on the arrangement that holds a clip of sound, as Bitwig Studio writes its own:
+    // the outer one is the box on the timeline, the inner one what plays in it.
+    let _ = writeln!(
+        x,
+        r#"          <Clip time="0.0" duration="{:.9}" contentTimeUnit="beats" playStart="0.0" name="{}">"#,
+        beats(track.seconds),
+        escape(&track.name)
+    );
+    let _ = writeln!(x, r#"            <Clips id="{}">"#, ids.next());
+    let whole = [Piece {
+        at: 0.0,
+        from: 0.0,
+        length: track.seconds,
+        fade_in: 0.0,
+        fade_out: 0.0,
+    }];
+    // Each piece is an event of sound in the clip: where it plays, where it starts in the
+    // file, and its fades, all in beats as the clip counts.
+    for piece in if track.pieces.is_empty() {
+        &whole[..]
+    } else {
+        &track.pieces[..]
+    } {
+        let _ = writeln!(
+            x,
+            r#"              <Clip time="{:.9}" duration="{:.9}" contentTimeUnit="beats" playStart="{:.9}" fadeTimeUnit="beats" fadeInTime="{:.9}" fadeOutTime="{:.9}">"#,
+            beats(piece.at),
+            beats(piece.length),
+            beats(piece.from),
+            beats(piece.fade_in),
+            beats(piece.fade_out)
+        );
+        // "raw": played as it is, neither stretched nor tuned to the tempo.
+        let _ = writeln!(
+            x,
+            r#"                <Audio algorithm="raw" channels="{}" duration="{:.9}" sampleRate="{}" id="{}">"#,
+            track.channels,
+            track.seconds,
+            track.rate,
+            ids.next()
+        );
+        let external = if external { r#" external="true""# } else { "" };
+        let _ = writeln!(x, r#"                  <File path="{}"{external}/>"#, escape(file));
+        let _ = writeln!(x, "                </Audio>");
+        let _ = writeln!(x, "              </Clip>");
+    }
+    let _ = writeln!(x, "            </Clips>");
+    let _ = writeln!(x, "          </Clip>");
+    let _ = writeln!(x, "        </Clips>");
+    if !track.ride.is_empty() {
+        let _ = writeln!(
+            x,
+            r#"        <Points timeUnit="beats" unit="linear" id="{}">"#,
+            ids.next()
+        );
+        let _ = writeln!(x, r#"          <Target parameter="{}"/>"#, volume);
+        for &(seconds, db) in &track.ride {
+            let _ = writeln!(
+                x,
+                r#"          <RealPoint time="{:.6}" value="{:.6}" interpolation="linear"/>"#,
+                beats(seconds),
+                linear(track.volume_db + db)
+            );
+        }
+        let _ = writeln!(x, "        </Points>");
     }
 }
 
 /// The `project.xml` of these tracks. With `linked`, the sound stays where it is and the project
 /// points at it; otherwise it is expected in the archive under [`archive_names`].
 pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
-    let mut ids = Ids(0);
+    let mut ids = Ids::new("id");
     let names = archive_names(tracks);
     let presets = preset_names(tracks);
-    let beats = |seconds: f64| seconds * bpm / 60.0;
     let mut x = String::new();
     // Writing to a string cannot fail.
     let _ = writeln!(x, r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
@@ -215,82 +380,7 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
             r#"      <Channel audioChannels="2" destination="{master_channel}" role="regular" solo="false" id="{}">"#,
             ids.next()
         );
-        if !track.bands.is_empty() || !track.plugins.is_empty() {
-            let _ = writeln!(x, "        <Devices>");
-        }
-        for (plugin, preset) in track.plugins.iter().zip(presets) {
-            let _ = writeln!(
-                x,
-                r#"          <ClapPlugin deviceID="{}" deviceName="{name}" deviceRole="audioFX" loaded="true" id="{}" name="{name}">"#,
-                escape(&plugin.id),
-                ids.next(),
-                name = escape(&plugin.name)
-            );
-            let _ = writeln!(
-                x,
-                r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
-                ids.next()
-            );
-            let _ = writeln!(x, r#"            <State path="{}"/>"#, escape(preset));
-            let _ = writeln!(x, "          </ClapPlugin>");
-        }
-        if !track.bands.is_empty() {
-            let _ = writeln!(
-                x,
-                r#"          <Equalizer deviceName="EQ" deviceRole="audioFX" loaded="true" id="{}" name="EQ">"#,
-                ids.next()
-            );
-            let _ = writeln!(
-                x,
-                r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
-                ids.next()
-            );
-            for band in &track.bands {
-                let (kind, frequency, q, gain) = match *band {
-                    Band::HighPass { frequency } => ("highPass", frequency, HIGH_PASS_Q, None),
-                    Band::Bell { frequency, q, gain_db } => ("bell", frequency, q, Some(gain_db)),
-                    Band::Shelf {
-                        frequency,
-                        gain_db,
-                        high,
-                    } => (
-                        if high { "highShelf" } else { "lowShelf" },
-                        frequency,
-                        HIGH_PASS_Q,
-                        Some(gain_db),
-                    ),
-                };
-                let order = if gain.is_none() { r#" order="2""# } else { "" };
-                let _ = writeln!(x, r#"            <Band type="{kind}"{order}>"#);
-                let _ = writeln!(
-                    x,
-                    r#"              <Freq max="20000.000000" min="20.000000" unit="hertz" value="{frequency:.6}" id="{}" name="Freq"/>"#,
-                    ids.next()
-                );
-                if let Some(gain) = gain {
-                    let _ = writeln!(
-                        x,
-                        r#"              <Gain max="24.000000" min="-24.000000" unit="decibel" value="{gain:.6}" id="{}" name="Gain"/>"#,
-                        ids.next()
-                    );
-                }
-                let _ = writeln!(
-                    x,
-                    r#"              <Q max="20.000000" min="0.100000" unit="linear" value="{q:.6}" id="{}" name="Q"/>"#,
-                    ids.next()
-                );
-                let _ = writeln!(
-                    x,
-                    r#"              <Enabled value="true" id="{}" name="Enabled"/>"#,
-                    ids.next()
-                );
-                let _ = writeln!(x, "            </Band>");
-            }
-            let _ = writeln!(x, "          </Equalizer>");
-        }
-        if !track.bands.is_empty() || !track.plugins.is_empty() {
-            let _ = writeln!(x, "        </Devices>");
-        }
+        devices_xml(&mut x, track, presets, &mut ids);
         let _ = writeln!(x, r#"        <Mute value="false" id="{}" name="Mute"/>"#, ids.next());
         let _ = writeln!(
             x,
@@ -336,80 +426,12 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
     let _ = writeln!(x, r#"    <Lanes timeUnit="beats" id="{}">"#, ids.next());
     for (index, track) in tracks.iter().enumerate() {
         let _ = writeln!(x, r#"      <Lanes track="{}" id="{}">"#, track_ids[index], ids.next());
-        let _ = writeln!(x, r#"        <Clips id="{}">"#, ids.next());
-        // A clip on the arrangement that holds a clip of sound, as Bitwig Studio writes its own:
-        // the outer one is the box on the timeline, the inner one what plays in it.
-        let _ = writeln!(
-            x,
-            r#"          <Clip time="0.0" duration="{:.9}" contentTimeUnit="beats" playStart="0.0" name="{}">"#,
-            beats(track.seconds),
-            escape(&track.name)
-        );
-        let _ = writeln!(x, r#"            <Clips id="{}">"#, ids.next());
-        let whole = [Piece {
-            at: 0.0,
-            from: 0.0,
-            length: track.seconds,
-            fade_in: 0.0,
-            fade_out: 0.0,
-        }];
-        // Each piece is an event of sound in the clip: where it plays, where it starts in the
-        // file, and its fades, all in beats as the clip counts.
-        for piece in if track.pieces.is_empty() {
-            &whole[..]
+        let file = if linked {
+            track.source.to_string_lossy().into_owned()
         } else {
-            &track.pieces[..]
-        } {
-            let _ = writeln!(
-                x,
-                r#"              <Clip time="{:.9}" duration="{:.9}" contentTimeUnit="beats" playStart="{:.9}" fadeTimeUnit="beats" fadeInTime="{:.9}" fadeOutTime="{:.9}">"#,
-                beats(piece.at),
-                beats(piece.length),
-                beats(piece.from),
-                beats(piece.fade_in),
-                beats(piece.fade_out)
-            );
-            // "raw": played as it is, neither stretched nor tuned to the tempo.
-            let _ = writeln!(
-                x,
-                r#"                <Audio algorithm="raw" channels="{}" duration="{:.9}" sampleRate="{}" id="{}">"#,
-                track.channels,
-                track.seconds,
-                track.rate,
-                ids.next()
-            );
-            let _ = if linked {
-                writeln!(
-                    x,
-                    r#"                  <File path="{}" external="true"/>"#,
-                    escape(&track.source.to_string_lossy())
-                )
-            } else {
-                writeln!(x, r#"                  <File path="{}"/>"#, escape(&names[index]))
-            };
-            let _ = writeln!(x, "                </Audio>");
-            let _ = writeln!(x, "              </Clip>");
-        }
-        let _ = writeln!(x, "            </Clips>");
-        let _ = writeln!(x, "          </Clip>");
-        let _ = writeln!(x, "        </Clips>");
-        if !track.ride.is_empty() {
-            let _ = writeln!(
-                x,
-                r#"        <Points timeUnit="beats" unit="linear" id="{}">"#,
-                ids.next()
-            );
-            let _ = writeln!(x, r#"          <Target parameter="{}"/>"#, volumes[index]);
-            for &(seconds, db) in &track.ride {
-                let _ = writeln!(
-                    x,
-                    r#"          <RealPoint time="{:.6}" value="{:.6}" interpolation="linear"/>"#,
-                    beats(seconds),
-                    linear(track.volume_db + db)
-                );
-            }
-            let _ = writeln!(x, "        </Points>");
-        }
+            names[index].clone()
+        };
+        lane_xml(&mut x, track, &file, linked, &volumes[index], bpm, &mut ids);
         let _ = writeln!(x, "      </Lanes>");
     }
     let _ = writeln!(x, r#"      <Lanes track="{master_track}" id="{}">"#, ids.next());

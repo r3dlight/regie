@@ -17,7 +17,7 @@ mixage, et laisse le goût à la personne qui mixe.
 
 Régie est tout neuf. Ce qui a été vérifié à ce jour :
 
-- Par les tests automatiques (56) : la mesure du volume perçu sur le signal d'essai de l'EBU
+- Par les tests automatiques (63) : la mesure du volume perçu sur le signal d'essai de l'EBU
   Tech 3341 et les coefficients imprimés dans l'UIT-R BS.1770, les filtres, la lecture des
   fichiers WAV, l'archive, les décisions sur un morceau synthétique de neuf pistes, le calage
   des voix sur des syllabes synthétiques, et le son à travers Tessiture, Épure et Relief avec
@@ -82,6 +82,7 @@ regie --demo /tmp/essai && regie /tmp/essai
 | `--no-thin` | Pas de coupes là où plusieurs pistes s'empilent dans la même bande. |
 | `--no-depth` | Chœurs et claviers aussi brillants que le reste. |
 | `--peak <dB>` | Où placer la plus haute crête du mix, −6 dBFS par défaut. |
+| `--project <fichier>` | Remixe de zéro un projet enregistré par l'hôte ; voir plus bas. |
 | `--link` | Laisse le son où il est : le projet pointe vers les fichiers au lieu d'en contenir une copie. |
 | `--lang fr\|en` | Langue du rapport. Par défaut : celle du système. |
 
@@ -232,6 +233,28 @@ peut pas faire tourner.
 Tessiture ne joue ses corrections que si l'hôte tourne à la fréquence d'échantillonnage du
 fichier, et son état contient toute la prise : un projet grossit d'à peu près la taille de chaque
 fichier de voix.
+
+## Remixer un projet enregistré
+
+`regie --project morceau.dawproject` prend un projet exporté par l'hôte (dans Bitwig Studio :
+Fichier › Exporter, DAWproject) et le remixe de zéro, au tempo du projet :
+
+- **Les pistes actives qui contiennent du son** sont mises à plat, un fichier chacune depuis le
+  début du morceau, et mixées. Leurs appareils, leur fader, leur panoramique et leur automation
+  sont remplacés par ce que Régie décide.
+- **Les pistes muettes restent muettes**, avec tout ce qu'elles portent.
+- **Les pistes de notes** ne s'entendent pas ici et sont laissées telles quelles : faites-en
+  d'abord un bounce. Celle dont le bounce joue à côté (une piste nommée `^` suivi de son nom,
+  comme Bitwig nomme un bounce) est rendue muette, pour ne pas entendre les deux ensemble.
+- **Les appareils du master** sont gardés, éteints.
+- Une piste dont l'hôte étire le son, ou le joue en boucle, est laissée telle quelle, et le
+  rapport le dit.
+
+Le résultat va dans un nouveau dossier à côté du projet (`morceau mix Régie`), avec les pistes à
+plat, les deux fichiers à comparer et le rapport. **Rien n'est écrasé** : ni le projet lu, ni un
+résultat déjà là. Bitwig Studio n'exporte pas l'état de ses propres appareils (Sampler, Reverb…),
+seulement celui des plugins : sur les pistes laissées telles quelles, ils reviennent avec leurs
+réglages par défaut.
 
 ## Limites
 

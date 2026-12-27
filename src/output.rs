@@ -25,20 +25,9 @@ pub fn default_folder(first_stem: &Path) -> PathBuf {
         .join("regie")
 }
 
-/// Writes the project, `after.wav`, `before.wav` and the report into `folder`, and returns their
-/// paths in that order. An error names the file it happened on.
-pub fn write(
-    mix: &Mix,
-    folder: &Path,
-    title: &str,
-    bpm: f64,
-    linked: bool,
-    lang: Lang,
-) -> Result<Vec<PathBuf>, String> {
-    let io = |path: &Path, error: std::io::Error| format!("{} : {error}", path.display());
-    std::fs::create_dir_all(folder).map_err(|error| io(folder, error))?;
-    let tracks: Vec<dawproject::Track> = mix
-        .tracks
+/// The tracks of a mix as the project file takes them. Silent tracks are left out.
+pub fn project_tracks(mix: &Mix) -> Vec<dawproject::Track> {
+    mix.tracks
         .iter()
         .filter(|track| track.loudness.is_some())
         .map(|track| dawproject::Track {
@@ -81,17 +70,44 @@ pub fn write(
                 })
                 .collect(),
         })
-        .collect();
+        .collect()
+}
+
+fn failed(path: &Path, error: std::io::Error) -> String {
+    format!("{} : {error}", path.display())
+}
+
+/// Writes `after.wav`, `before.wav` and the report, followed by `notes`, into `folder`, and
+/// returns their paths in that order.
+pub fn write_beside(mix: &Mix, folder: &Path, bpm: f64, lang: Lang, notes: &str) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(folder).map_err(|error| failed(folder, error))?;
+    let (after, before) = (folder.join(lang.after()), folder.join(lang.before()));
+    wav::write(&after, &mix.after).map_err(|error| failed(&after, error))?;
+    wav::write(&before, &mix.before).map_err(|error| failed(&before, error))?;
+    let report = folder.join(lang.report());
+    std::fs::write(&report, report::text(lang, mix, bpm) + notes).map_err(|error| failed(&report, error))?;
+    Ok(vec![after, before, report])
+}
+
+/// Writes the project, `after.wav`, `before.wav` and the report into `folder`, and returns their
+/// paths in that order. An error names the file it happened on.
+pub fn write(
+    mix: &Mix,
+    folder: &Path,
+    title: &str,
+    bpm: f64,
+    linked: bool,
+    lang: Lang,
+) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(folder).map_err(|error| failed(folder, error))?;
+    let tracks = project_tracks(mix);
     let project = folder.join(format!("{title}.dawproject"));
     let comment = lang.pick(
         "Mix proposé par Régie. Le rapport est à côté du projet.",
         "Mix proposed by Régie. The report is beside the project.",
     );
-    dawproject::write(&project, &tracks, bpm, linked, title, comment).map_err(|error| io(&project, error))?;
-    let (after, before) = (folder.join(lang.after()), folder.join(lang.before()));
-    wav::write(&after, &mix.after).map_err(|error| io(&after, error))?;
-    wav::write(&before, &mix.before).map_err(|error| io(&before, error))?;
-    let report = folder.join(lang.report());
-    std::fs::write(&report, report::text(lang, mix, bpm)).map_err(|error| io(&report, error))?;
-    Ok(vec![project, after, before, report])
+    dawproject::write(&project, &tracks, bpm, linked, title, comment).map_err(|error| failed(&project, error))?;
+    let mut written = vec![project];
+    written.extend(write_beside(mix, folder, bpm, lang, "")?);
+    Ok(written)
 }

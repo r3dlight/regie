@@ -3285,6 +3285,7 @@ dependencies = [
  "cpal",
  "eframe",
  "epure",
+ "miniz_oxide 0.9.1",
  "realfft",
  "relief",
  "rfd",

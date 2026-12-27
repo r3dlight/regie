@@ -109,6 +109,112 @@ impl<W: Write + Seek> Zip<W> {
     }
 }
 
+/// An archive read back: one saved by a host, whose files may be deflated.
+pub struct Archive {
+    bytes: Vec<u8>,
+    files: Vec<Held>,
+}
+
+struct Held {
+    name: String,
+    deflated: bool,
+    crc: u32,
+    packed: usize,
+    size: usize,
+    header: usize,
+}
+
+fn broken(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_string())
+}
+
+impl Archive {
+    pub fn open(path: &std::path::Path) -> io::Result<Self> {
+        Self::read_from(std::fs::read(path)?)
+    }
+
+    pub fn read_from(bytes: Vec<u8>) -> io::Result<Self> {
+        let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+        let u32_at = |at: usize| {
+            bytes
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let not_zip = || broken("not a ZIP archive");
+        // The directory is found from the end, behind a comment of 64 KiB at most.
+        let end = (0..=bytes.len().saturating_sub(22))
+            .rev()
+            .take(1 << 16)
+            .find(|&at| u32_at(at) == Some(0x0605_4b50))
+            .ok_or_else(not_zip)?;
+        let count = u16_at(end + 10).ok_or_else(not_zip)?;
+        let mut at = u32_at(end + 16).ok_or_else(not_zip)? as usize;
+        if count == 0xFFFF || at == u32::MAX as usize {
+            return Err(broken("archives beyond 4 GB are not read"));
+        }
+        let mut files = Vec::with_capacity(count);
+        for _ in 0..count {
+            if u32_at(at) != Some(0x0201_4b50) {
+                return Err(not_zip());
+            }
+            let field = |offset: usize| u32_at(at + offset).map(|value| value as usize).ok_or_else(not_zip);
+            let method = u16_at(at + 10).ok_or_else(not_zip)?;
+            let lengths = [u16_at(at + 28), u16_at(at + 30), u16_at(at + 32)];
+            let [Some(name), Some(extra), Some(comment)] = lengths else {
+                return Err(not_zip());
+            };
+            let text = bytes.get(at + 46..at + 46 + name).ok_or_else(not_zip)?;
+            if method != 0 && method != 8 {
+                return Err(broken("a file of the archive is packed in a way that is not read"));
+            }
+            files.push(Held {
+                name: String::from_utf8_lossy(text).into_owned(),
+                deflated: method == 8,
+                crc: field(16)? as u32,
+                packed: field(20)?,
+                size: field(24)?,
+                header: field(42)?,
+            });
+            at += 46 + name + extra + comment;
+        }
+        Ok(Self { bytes, files })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|file| file.name.as_str())
+    }
+
+    pub fn holds(&self, name: &str) -> bool {
+        self.files.iter().any(|file| file.name == name)
+    }
+
+    /// A file of the archive, unpacked and checked against its checksum.
+    pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
+        let file = self
+            .files
+            .iter()
+            .find(|file| file.name == name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name}: not in the archive")))?;
+        let cut = || broken("the archive is cut short");
+        let header = self.bytes.get(file.header..file.header + 30).ok_or_else(cut)?;
+        let skip = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]) as usize;
+        let start = file.header + 30 + skip(26) + skip(28);
+        let packed = self.bytes.get(start..start + file.packed).ok_or_else(cut)?;
+        let data = if file.deflated {
+            miniz_oxide::inflate::decompress_to_vec_with_limit(packed, file.size)
+                .map_err(|_| broken("a file of the archive does not unpack"))?
+        } else {
+            packed.to_vec()
+        };
+        let mut crc = Crc::new();
+        crc.update(&data);
+        if data.len() != file.size || crc.value() != file.crc {
+            return Err(broken("a file of the archive is damaged"));
+        }
+        Ok(data)
+    }
+}
+
 /// Names are in UTF-8.
 const FLAGS: u16 = 1 << 11;
 /// Every file is dated the first of January 2024 at midnight: the archive then only depends on
@@ -194,5 +300,46 @@ mod tests {
         let second = u32_at(directory + 46 + 11 + 42);
         assert_eq!(second, 51);
         assert_eq!(u32_at(second + 18), 100_000);
+    }
+
+    #[test]
+    fn an_archive_is_read_back_stored_or_deflated() {
+        let mut zip = Zip::new(std::io::Cursor::new(Vec::new()));
+        zip.add("project.xml", &b"<Project/>"[..]).unwrap();
+        zip.add("audio/a b.wav", &[7u8; 5000][..]).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let archive = Archive::read_from(bytes).unwrap();
+        assert_eq!(archive.names().collect::<Vec<_>>(), ["project.xml", "audio/a b.wav"]);
+        assert_eq!(archive.read("project.xml").unwrap(), b"<Project/>");
+        assert_eq!(archive.read("audio/a b.wav").unwrap(), vec![7u8; 5000]);
+        assert!(archive.read("absent").is_err());
+
+        // The same file deflated, as `zip -9` writes it: "hello hello hello hello\n".
+        let packed = [0xcbu8, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0xb9, 0x00];
+        let text = b"hello hello hello hello\n";
+        let mut crc = Crc::new();
+        crc.update(text);
+        let mut bytes = local_header("t", crc.value(), text.len() as u32);
+        bytes[8] = 8;
+        bytes[18..22].copy_from_slice(&(packed.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&packed);
+        let directory = bytes.len() as u32;
+        bytes.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        bytes.extend_from_slice(&[20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&crc.value().to_le_bytes());
+        bytes.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.push(b't');
+        bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        bytes.extend_from_slice(&47u32.to_le_bytes());
+        bytes.extend_from_slice(&directory.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        let archive = Archive::read_from(bytes.clone()).unwrap();
+        assert_eq!(archive.read("t").unwrap(), text);
+        // A damaged file is refused.
+        bytes[32] ^= 0x10;
+        assert!(Archive::read_from(bytes).unwrap().read("t").is_err());
     }
 }

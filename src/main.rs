@@ -4,8 +4,9 @@ use regie::mix::{self, Options, Ride, Source};
 use regie::output;
 use regie::report::{self, Lang};
 use regie::roles::{self, Role};
+use regie::session::{self, Session, Standing, Why};
 use regie::wav;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const HELP_FR: &str = "\
@@ -41,6 +42,9 @@ Options
       --no-depth          chœurs et claviers aussi brillants que le reste
       --peak <dB>         crête du mix, en dBFS (−6 par défaut)
       --link              laisse le son où il est au lieu de le copier dans le projet
+      --project <fichier> remixe de zéro un projet exporté par l'hôte en DAWproject : les pistes
+                          actives qui contiennent du son sont mixées, les autres restent telles
+                          quelles, et le tempo est celui du projet
       --lang fr|en        langue
       --demo <dossier>    écrit un petit morceau synthétique mal équilibré, pour essayer l'outil
   -h, --help              cette aide
@@ -80,6 +84,9 @@ Options
       --no-depth          backing vocals and keys as bright as the rest
       --peak <dB>         peak of the mix, in dBFS (−6 by default)
       --link              leaves the sound where it is instead of copying it into the project
+      --project <file>    mixes again from scratch a project the host exported as DAWproject:
+                          the active tracks that hold sound are mixed, the others stay as they
+                          are, and the tempo is that of the project
       --lang fr|en        language
       --demo <folder>     writes a small synthetic song, badly balanced, to try the tool on
   -h, --help              this help
@@ -95,6 +102,8 @@ struct Args {
     roles: Vec<(String, Role)>,
     options: Options,
     link: bool,
+    /// A project saved by a host, to mix again from scratch.
+    project: Option<PathBuf>,
     demo: Option<PathBuf>,
     lang: Lang,
     help: bool,
@@ -111,6 +120,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         roles: Vec::new(),
         options: Options::assisted(),
         link: false,
+        project: None,
         demo: None,
         lang: Lang::of_system(),
         help: false,
@@ -233,6 +243,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--no-depth" => parsed.options.depth = false,
             "--no-thin" => parsed.options.build_up = false,
             "--link" => parsed.link = true,
+            "--project" => parsed.project = Some(PathBuf::from(value(arg)?)),
             "--demo" => parsed.demo = Some(PathBuf::from(value(arg)?)),
             "--lang" => {
                 rest.next();
@@ -252,7 +263,151 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(parsed)
 }
 
+/// A track to mix, with its role: the one given for a word of its name, or the one its name says.
+fn source(args: &Args, name: String, path: PathBuf) -> Source {
+    let lower = name.to_lowercase();
+    let (read, reading) = roles::read(&name);
+    let given = args
+        .roles
+        .iter()
+        .rev()
+        .find(|(word, _)| lower.contains(word))
+        .map(|(_, role)| *role);
+    Source {
+        name,
+        path,
+        role: given.unwrap_or(read),
+        near: given.is_none() && reading == roles::Reading::Near,
+    }
+}
+
+/// Mixes again, from scratch, a project saved by a host as a DAWproject file.
+fn run_project(args: &Args, project: &Path) -> Result<(), String> {
+    let lang = args.lang;
+    let shown = project.display();
+    let mut session = Session::open(project).map_err(|error| match error {
+        session::Error::File(error) => format!("{shown} : {error}"),
+        session::Error::Project(what) => format!(
+            "{shown} : {} ({what})",
+            lang.pick("ce n'est pas un fichier DAWproject", "not a DAWproject file")
+        ),
+        session::Error::InSeconds => format!(
+            "{shown} : {}",
+            lang.pick(
+                "son arrangement est compté en secondes, ce qui n'est pas lu",
+                "its arrangement is counted in seconds, which is not read"
+            )
+        ),
+    })?;
+    let name = project
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let title = format!("{name} {}", lang.pick("mix Régie", "Régie mix"));
+    let out = args.out.clone().unwrap_or_else(|| project.with_file_name(&title));
+    // Nothing that is there is written over: the mix goes to a folder of its own.
+    let written = out.join(format!("{title}.dawproject"));
+    if written.exists() {
+        return Err(format!(
+            "{} : {}",
+            written.display(),
+            lang.pick(
+                "ce projet existe déjà ; donnez un autre dossier avec -o",
+                "this project is already there; give another folder with -o"
+            )
+        ));
+    }
+    session.write_stems(&out.join(lang.pick("pistes", "stems")))?;
+    let sources: Vec<Source> = session
+        .entries
+        .iter()
+        .filter_map(|entry| Some(source(args, entry.name.clone(), entry.stem.clone()?)))
+        .collect();
+    // The tempo is that of the project, so the vocals can be put in time against it.
+    let bpm = if args.bpm_given { args.bpm } else { session.bpm };
+    let mut notes = format!("\n{}\n", lang.pick("Pistes du projet", "Tracks of the project"));
+    for entry in &session.entries {
+        let what = match &entry.standing {
+            Standing::Mixed => lang.pick("mixée de zéro", "mixed from scratch").to_string(),
+            Standing::Muted => lang
+                .pick("muette, laissée telle quelle", "muted, left as it is")
+                .to_string(),
+            Standing::Bounced => lang
+                .pick(
+                    "notes dont le son est sur la piste « ^ » du même nom : rendue muette",
+                    "notes whose sound is on the \"^\" track of the same name: muted",
+                )
+                .to_string(),
+            Standing::Notes => lang
+                .pick(
+                    "notes, que Régie n'entend pas : laissée telle quelle",
+                    "notes, which Régie cannot hear: left as it is",
+                )
+                .to_string(),
+            Standing::Empty => lang
+                .pick("vide, laissée telle quelle", "empty, left as it is")
+                .to_string(),
+            Standing::Unread(why) => format!(
+                "{} : {}",
+                lang.pick("laissée telle quelle", "left as it is"),
+                match why {
+                    Why::Stretched => lang
+                        .pick("son étiré par l'hôte", "sound stretched by the host")
+                        .to_string(),
+                    Why::Looped => lang.pick("clip en boucle", "looped clip").to_string(),
+                    Why::Rates => lang
+                        .pick(
+                            "fichiers de fréquences d'échantillonnage différentes",
+                            "files at different sample rates"
+                        )
+                        .to_string(),
+                    Why::File(file) => format!("{file} {}", lang.pick("illisible", "cannot be read")),
+                }
+            ),
+        };
+        notes.push_str(&format!("  {} : {what}\n", entry.name));
+    }
+    notes.push_str(lang.pick(
+        "  Master : ses appareils sont gardés, éteints.\n",
+        "  Master: its devices are kept, switched off.\n",
+    ));
+    if sources.is_empty() {
+        return Err(format!(
+            "{}{notes}",
+            lang.pick(
+                "Aucune piste active du projet ne contient de son.",
+                "No active track of the project holds sound."
+            )
+        ));
+    }
+    eprintln!(
+        "{} {} {} ({bpm:.1} BPM)…",
+        lang.pick("Mixage de", "Mixing"),
+        sources.len(),
+        lang.pick("pistes", "tracks")
+    );
+    let options = Options {
+        bpm,
+        align: args.align,
+        ..args.options
+    };
+    let mix = mix::mix(&sources, &options).map_err(|error| report::mix_error(lang, &error))?;
+    session
+        .write(&mix, bpm, &written)
+        .map_err(|error| format!("{} : {error}", written.display()))?;
+    let beside = output::write_beside(&mix, &out, bpm, lang, &notes)?;
+    print!("{}{notes}", report::text(lang, &mix, bpm));
+    println!("\n{}", lang.pick("Écrit dans", "Written to"));
+    for path in std::iter::once(written).chain(beside) {
+        println!("  {}", path.display());
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<(), String> {
+    if let Some(project) = &args.project {
+        return run_project(args, project);
+    }
     let lang = args.lang;
     let files = wav::find(&args.inputs).map_err(|error| error.to_string())?;
     if files.is_empty() {
@@ -265,20 +420,7 @@ fn run(args: &Args) -> Result<(), String> {
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let lower = name.to_lowercase();
-            let (read, reading) = roles::read(&name);
-            let given = args
-                .roles
-                .iter()
-                .rev()
-                .find(|(word, _)| lower.contains(word))
-                .map(|(_, role)| *role);
-            Source {
-                name,
-                path: std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
-                role: given.unwrap_or(read),
-                near: given.is_none() && reading == roles::Reading::Near,
-            }
+            source(args, name, std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
         })
         .collect();
     for (word, _) in &args.roles {
@@ -341,7 +483,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if parsed.help || parsed.inputs.is_empty() {
+    if parsed.help || (parsed.inputs.is_empty() && parsed.project.is_none()) {
         print!("{}", parsed.lang.pick(HELP_FR, HELP_EN));
         return if parsed.help {
             ExitCode::SUCCESS
