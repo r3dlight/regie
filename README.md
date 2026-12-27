@@ -16,7 +16,7 @@ mixing, and leaves the taste to the person who mixes.
 
 Régie is new. What has been verified so far:
 
-- By the automated tests (63): the loudness measure against the test signal of EBU Tech 3341 and
+- By the automated tests (65): the loudness measure against the test signal of EBU Tech 3341 and
   the coefficients printed in ITU-R BS.1770, the filters, the reading of WAV files, the archive,
   the decisions on a synthetic song of nine tracks, the timing of vocals on synthetic syllables,
   and the sound through Tessiture, Épure and Relief with the state written for each.
@@ -74,7 +74,8 @@ regie --demo /tmp/trial && regie /tmp/trial
 | `--ride-depth <%>` | How far the moves go, 100 by default (±3 dB on the vocal, ±1.5 dB elsewhere), from 50 to 200. |
 | `--no-filters` | No high-pass filters. |
 | `--no-eq` | No cuts to make room for the vocal and the kick drum. |
-| `--no-pan` | Everything stays in the middle. |
+| `--pan <word>=<place>` | Pan of the tracks whose name holds this word: `L` or `R` and 0 to 100 (`L40`, `R60`), or `C`. The others are placed around it. |
+| `--no-pan` | Everything stays in the middle, except the pans asked for. |
 | `--no-thin` | No cuts where several tracks pile up in the same band. |
 | `--no-depth` | Backing vocals and keys as bright as the rest. |
 | `--peak <dB>` | Where the highest peak of the mix is put, −6 dBFS by default. |
@@ -125,10 +126,16 @@ The reading is tolerant: a role word is found next to a number or a name (`voix_
    a few points on half decibels, as a hand would have drawn it. With `--ride all`, the other
    tracks are evened out around their own level (40 %, ±1.5 dB), without becoming louder or
    quieter on the whole.
-6. **Pans.** Kick, snare, bass and lead vocal stay in the middle, as do stereo files and tracks
-   whose weight sits under 200 Hz. The others go left and right role by role, the loudest first
-   and each on the lighter side, so that both sides weigh the same (hit records keep them within
-   0.8 dB, Pestana and Reiss).
+6. **Pans, from the spectra.** Kick, snare, bass and lead vocal stay in the middle, as do wide
+   stereo files and tracks with more than half of their energy under 200 Hz, which to one side
+   would tilt the low end. The others are placed one by one, the loudest first, each on the side
+   where it covers less of what already plays, band by band: two tracks that share a range end
+   up apart, whatever their roles. Where neither side is clearer, the track goes to the one that
+   carries less, so that both sides weigh the same (hit records keep them within 0.8 dB, Pestana
+   and Reiss). A wide file that already leans to a side counts there. The report says why a
+   track stayed in the middle. **The person who mixes has the last word**: `--pan word=L40`, or
+   a drag on the pan in the window (a double click gives the choice back), fixes a track, and
+   the others are placed around it.
 7. **Level of the whole.** Every fader moves by the same amount so that the mix peaks at −6 dBFS.
    Faders and cuts are on half decibels.
 

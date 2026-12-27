@@ -267,6 +267,29 @@ pub fn remark(lang: Lang, track: &Track, remark: &Remark) -> String {
                 "reaches full scale: it may have been clipped before it got here.",
             )
             .to_string(),
+        Remark::KeptLow(share) => format!(
+            "{} {:.0} % {}",
+            lang.pick("gardée au centre :", "kept in the middle:"),
+            share * 100.0,
+            lang.pick(
+                "de son énergie est sous 200 Hz, et sur un côté elle ferait pencher le grave. À placer vous-même si vous y tenez.",
+                "of its energy is under 200 Hz, and to one side it would tilt the low end. Place it yourself if you want it there."
+            )
+        ),
+        Remark::Leans(db) => format!(
+            "{} {} dB {} {}",
+            lang.pick("son fichier penche déjà de", "its file already leans by"),
+            lang.plain(db.abs()),
+            if *db < 0.0 {
+                lang.pick("à gauche", "to the left")
+            } else {
+                lang.pick("à droite", "to the right")
+            },
+            lang.pick(
+                ": son panoramique est laissé au centre, et les autres pistes en tiennent compte.",
+                ": its pan is left in the middle, and the other tracks take it into account."
+            )
+        ),
         Remark::Near => format!(
             "{} « {} » {}",
             lang.pick("rôle", "role"),

@@ -17,7 +17,7 @@ mixage, et laisse le goût à la personne qui mixe.
 
 Régie est tout neuf. Ce qui a été vérifié à ce jour :
 
-- Par les tests automatiques (63) : la mesure du volume perçu sur le signal d'essai de l'EBU
+- Par les tests automatiques (65) : la mesure du volume perçu sur le signal d'essai de l'EBU
   Tech 3341 et les coefficients imprimés dans l'UIT-R BS.1770, les filtres, la lecture des
   fichiers WAV, l'archive, les décisions sur un morceau synthétique de neuf pistes, le calage
   des voix sur des syllabes synthétiques, et le son à travers Tessiture, Épure et Relief avec
@@ -78,7 +78,8 @@ regie --demo /tmp/essai && regie /tmp/essai
 | `--ride-depth <%>` | Ampleur du suivi, 100 par défaut (±3 dB sur la voix, ±1,5 dB ailleurs), de 50 à 200. |
 | `--no-filters` | Pas de coupe-bas. |
 | `--no-eq` | Pas de coupes pour dégager la voix et la grosse caisse. |
-| `--no-pan` | Tout reste au centre. |
+| `--pan <mot>=<place>` | Panoramique des pistes dont le nom contient ce mot : `G` ou `D` et 0 à 100 (`G40`, `D60`), ou `C`. Les autres se placent autour. |
+| `--no-pan` | Tout reste au centre, sauf les panoramiques demandés. |
 | `--no-thin` | Pas de coupes là où plusieurs pistes s'empilent dans la même bande. |
 | `--no-depth` | Chœurs et claviers aussi brillants que le reste. |
 | `--peak <dB>` | Où placer la plus haute crête du mix, −6 dBFS par défaut. |
@@ -135,10 +136,17 @@ approchant.
    écrite en quelques points, au demi-décibel, comme une main l'aurait tracée. Avec `--ride all`,
    les autres pistes sont égalisées autour de leur propre niveau (40 %, ±1,5 dB), sans devenir
    plus fortes ni plus faibles dans l'ensemble.
-6. **Panoramiques.** Grosse caisse, caisse claire, basse et voix restent au centre, ainsi que les
-   fichiers stéréo et les pistes dont le poids est sous 200 Hz. Les autres partent à gauche et à
-   droite rôle par rôle, la plus forte d'abord et chacune du côté le plus léger, pour que les deux
-   côtés pèsent autant (les tubes les tiennent à 0,8 dB près, Pestana et Reiss).
+6. **Panoramiques, d'après les spectres.** Grosse caisse, caisse claire, basse et voix restent au
+   centre, ainsi que les fichiers stéréo larges et les pistes dont plus de la moitié de l'énergie
+   est sous 200 Hz, qui sur un côté feraient pencher le grave. Les autres sont placées une à une,
+   la plus forte d'abord, chacune du côté où elle couvre le moins ce qui y joue déjà, bande par
+   bande : deux pistes qui partagent un registre finissent séparées, quels que soient leurs rôles.
+   Là où aucun côté n'est plus dégagé, la piste va du côté le moins chargé, pour que les deux
+   côtés pèsent autant (les tubes les tiennent à 0,8 dB près, Pestana et Reiss). Un fichier large
+   qui penche déjà d'un côté y compte. Le rapport dit pourquoi une piste est restée au centre.
+   **La personne qui mixe a le dernier mot** : `--pan mot=G40`, ou un glissement sur le
+   panoramique dans la fenêtre (un double-clic rend le choix), fixe une piste, et les autres se
+   placent autour.
 7. **Niveau de l'ensemble.** Tous les faders bougent de la même quantité pour que le mix culmine à
    −6 dBFS. Faders et coupes sont au demi-décibel.
 

@@ -183,6 +183,7 @@ impl App {
                 path,
                 role,
                 near: reading == Reading::Near,
+                pan: None,
             });
         }
         if self.sources.len() == before {
@@ -450,12 +451,30 @@ fn fader(ui: &mut Ui, lang: Lang, db: f64, tint: Color32, width: f32) {
     );
 }
 
-/// Where a track sits between left and right.
-fn pan(ui: &mut Ui, lang: Lang, pan: f64, tint: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(PAN_WIDTH, ROW_HEIGHT), Sense::hover());
+/// Where a track sits between left and right. Dragging places it by hand, and a double click
+/// gives the choice back: the answer is then the pan asked for, or none.
+fn pan(ui: &mut Ui, lang: Lang, pan: f64, given: bool, tint: Color32) -> Option<Option<f64>> {
+    let (rect, response) = ui.allocate_exact_size(vec2(PAN_WIDTH, ROW_HEIGHT), Sense::click_and_drag());
     let line = Rect::from_min_size(pos2(rect.left(), rect.center().y - 6.0), vec2(PAN_WIDTH - 14.0, 2.0));
+    // While it is dragged, the place under the pointer is shown; it is only asked for on release,
+    // so that the mix is worked out once.
+    let mut shown = pan;
+    let mut asked = None;
+    if response.dragged() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let place = ((pointer.x - line.center().x) / (line.width() * 0.5)).clamp(-1.0, 1.0) as f64;
+            shown = (place * 20.0).round() / 20.0;
+            ui.data_mut(|data| data.insert_temp(response.id, shown));
+        }
+    }
+    if response.drag_stopped() {
+        asked = ui.data_mut(|data| data.remove_temp::<f64>(response.id)).map(Some);
+    }
+    if response.double_clicked() {
+        asked = Some(None);
+    }
     let painter = ui.painter();
-    painter.rect_filled(line, 1.0, LINE);
+    painter.rect_filled(line, 1.0, if response.hovered() { TEXT_DIM } else { LINE });
     painter.line_segment(
         [
             pos2(line.center().x, line.top() - 3.0),
@@ -463,15 +482,32 @@ fn pan(ui: &mut Ui, lang: Lang, pan: f64, tint: Color32) {
         ],
         Stroke::new(1.0_f32, TEXT_DIM),
     );
-    let x = line.center().x + line.width() * 0.5 * pan as f32;
-    painter.circle_filled(pos2(x, line.center().y), 4.5, if pan == 0.0 { TEXT_DIM } else { tint });
+    let x = line.center().x + line.width() * 0.5 * shown as f32;
+    let knob = pos2(x, line.center().y);
+    painter.circle_filled(knob, 4.5, if shown == 0.0 && !given { TEXT_DIM } else { tint });
+    // A ring around a place chosen by hand.
+    if given || response.dragged() {
+        painter.circle_stroke(knob, 6.5, Stroke::new(1.0_f32, TEXT));
+    }
     painter.text(
         pos2(line.center().x, rect.center().y + 9.0),
         Align2::CENTER_CENTER,
-        report::pan(lang, pan),
+        report::pan(lang, shown),
         FontId::proportional(11.5),
-        TEXT_DIM,
+        if given { TEXT } else { TEXT_DIM },
     );
+    response.on_hover_text(if given {
+        lang.pick(
+            "Placée à la main. Glissez pour déplacer ; double-clic pour laisser Régie choisir.",
+            "Placed by hand. Drag to move; double-click to let Régie choose.",
+        )
+    } else {
+        lang.pick(
+            "Placée par Régie d'après les spectres. Glissez pour choisir vous-même.",
+            "Placed by Régie from the spectra. Drag to choose yourself.",
+        )
+    });
+    asked
 }
 
 /// The moves of a fader over the song, with the place the playback is at.
@@ -669,6 +705,7 @@ impl App {
         let mix = self.mix.clone();
         let playhead = mix.as_ref().map(|mix| self.player.position() / mix.rate as f64);
         let (mut new_role, mut removed) = (None, None);
+        let mut new_pan = None;
         let lang = self.lang;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -775,7 +812,9 @@ impl App {
                     match measured.filter(|track| track.loudness.is_some()) {
                         Some(track) => {
                             fader(ui, lang, track.volume_db, tint, columns.fader);
-                            pan(ui, lang, track.pan, tint);
+                            if let Some(asked) = pan(ui, lang, track.pan, source.pan.is_some(), tint) {
+                                new_pan = Some((index, asked));
+                            }
                             let layout = Layout::left_to_right(Align::Center);
                             // The chips stay in their column: what does not fit is cut off, and each
                             // still says what it is under the pointer.
@@ -874,6 +913,12 @@ impl App {
                 });
             }
         });
+        if let Some((index, pan)) = new_pan {
+            if self.sources[index].pan != pan {
+                self.sources[index].pan = pan;
+                self.changed(ui.ctx());
+            }
+        }
         if let Some((index, role)) = new_role {
             self.sources[index].role = role;
             self.sources[index].near = false;

@@ -33,6 +33,8 @@ Options
       --no-plugins        ni Tessiture, ni Épure, ni Relief sur les pistes
       --role <mot>=<rôle> rôle des pistes dont le nom contient ce mot. Rôles : voix, choeurs,
                           kick, snare, batterie, basse, guitare, claviers, autre
+      --pan <mot>=<place> panoramique des pistes dont le nom contient ce mot : G ou D suivi de
+                          0 à 100 (G40, D60), ou C. Les autres pistes se placent autour
       --ride <qui>        suivi du fader : all (toutes les pistes, par défaut), lead (la voix), none
       --ride-depth <%>    ampleur du suivi (100 par défaut, de 50 à 200)
       --no-filters        pas de coupe-bas
@@ -75,6 +77,8 @@ Options
       --no-plugins        no Tessiture, Épure or Relief on the tracks
       --role <word>=<role> role of the tracks whose name holds this word. Roles: lead, backing,
                           kick, snare, drums, bass, guitar, keys, other
+      --pan <word>=<place> pan of the tracks whose name holds this word: L or R followed by
+                          0 to 100 (L40, R60), or C. The other tracks are placed around it
       --ride <who>        fader moves: all (every track, the default), lead (the vocal), none
       --ride-depth <%>    how far the moves go (100 by default, from 50 to 200)
       --no-filters        no high-pass filters
@@ -100,6 +104,8 @@ struct Args {
     bpm_given: bool,
     align: f64,
     roles: Vec<(String, Role)>,
+    /// Pans asked for, by a word of the name of the track.
+    pans: Vec<(String, f64)>,
     options: Options,
     link: bool,
     /// A project saved by a host, to mix again from scratch.
@@ -118,6 +124,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         bpm_given: false,
         align: 0.5,
         roles: Vec::new(),
+        pans: Vec::new(),
         options: Options::assisted(),
         link: false,
         project: None,
@@ -191,6 +198,37 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 parsed
                     .roles
                     .push((word.to_lowercase(), Role::from_key(role).ok_or_else(wrong)?));
+            }
+            "--pan" => {
+                let text = value(arg)?;
+                let wrong = || {
+                    format!(
+                        "--pan {text} : {}",
+                        lang.pick(
+                            "attendu mot=place, la place étant G ou D suivi de 0 à 100 (G40, D60), ou C pour le centre",
+                            "expected word=place, the place being L or R followed by 0 to 100 (L40, R60), or C for the centre"
+                        )
+                    )
+                };
+                let (word, place) = text.rsplit_once('=').ok_or_else(wrong)?;
+                let place = place.trim().to_lowercase();
+                let side = match place.chars().next() {
+                    Some('l' | 'g') => -1.0,
+                    Some('r' | 'd') => 1.0,
+                    Some('c') if matches!(place.as_str(), "c" | "centre" | "center") => 0.0,
+                    _ => return Err(wrong()),
+                };
+                let amount = if side == 0.0 {
+                    0.0
+                } else {
+                    place[1..]
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|amount| (0.0..=100.0).contains(amount))
+                        .ok_or_else(wrong)?
+                };
+                parsed.pans.push((word.to_lowercase(), side * amount / 100.0));
             }
             "--ride" => {
                 parsed.options.ride = match value(arg)?.as_str() {
@@ -278,6 +316,12 @@ fn source(args: &Args, name: String, path: PathBuf) -> Source {
         path,
         role: given.unwrap_or(read),
         near: given.is_none() && reading == roles::Reading::Near,
+        pan: args
+            .pans
+            .iter()
+            .rev()
+            .find(|(word, _)| lower.contains(word))
+            .map(|(_, pan)| *pan),
     }
 }
 

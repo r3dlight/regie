@@ -188,6 +188,18 @@ impl Rules {
     /// Tracks whose weight sits under this frequency stay in the middle, in hertz (Perez-Gonzalez
     /// and Reiss, DAFx-07; Mansbridge, Finn and Reiss, AES 133, 2012).
     pub const CENTRE_BELOW: f64 = 200.0;
+    /// A track with more than this share of its power under [`Rules::CENTRE_BELOW`] stays in the
+    /// middle, whatever its role.
+    pub const MOSTLY_LOW: f64 = 0.5;
+    /// A wide file is said to lean to a side from this difference between its channels, as a
+    /// share of their power (about 2 dB).
+    pub const LEANS: f64 = 0.2;
+    /// A file of two channels is placed like one of a single channel when what differs between
+    /// its channels is this far under what they share, as a ratio of powers (20 dB). A choice.
+    pub const NARROW: f64 = 0.01;
+    /// One side is taken for clearer than the other when a track would cover this share less of
+    /// what plays there; under it, the track goes to the side that carries less. A choice.
+    pub const CLEARER: f64 = 0.1;
 
     /// How much less a track covers another for being elsewhere between the speakers, in
     /// decibels, when one is hard to a side and the other in the middle. That a sound masks less
@@ -240,6 +252,9 @@ pub struct Source {
     pub role: Role,
     /// The role was read from a word of the name that is only close to a known one.
     pub near: bool,
+    /// Where the person who mixes wants the track, from −1 (left) to 1 (right); none to let the
+    /// spectra decide.
+    pub pan: Option<f64>,
 }
 
 /// What can stop the work before it starts.
@@ -268,6 +283,12 @@ pub enum Remark {
     Shorter(f64),
     /// The fader would have gone above what a mixer has (+6 dB), and stops there.
     FaderAtTop,
+    /// Kept in the middle because this share of its power is low, where a track to one side
+    /// tilts the mix.
+    KeptLow(f64),
+    /// The two channels of the file differ, and it already leans to a side by this many
+    /// decibels, counted to the right: its pan was left alone.
+    Leans(f64),
 }
 
 /// What was measured on a track and decided for it.
@@ -287,6 +308,8 @@ pub struct Track {
     pub centroid: f64,
     pub volume_db: f64,
     pub pan: f64,
+    /// The pan that was asked for, if one was: `pan` is then that one.
+    pub given_pan: Option<f64>,
     pub bands: Vec<Band>,
     pub ride: Vec<(f64, f64)>,
     pub remarks: Vec<Remark>,
@@ -303,6 +326,10 @@ pub struct Track {
     power: Vec<f64>,
     /// The same by band.
     spectrum: Vec<[f32; BANDS]>,
+    /// One channel, or two that carry nearly the same sound: a track that can be placed.
+    narrow: bool,
+    /// Where the sound of the file already leans, from −1 (all on the left) to 1.
+    lean: f64,
 }
 
 /// How the mix measures, before and after.
@@ -565,6 +592,7 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         centroid: centroid(&totals(&spectrum)),
         volume_db: 0.0,
         pan: 0.0,
+        given_pan: source.pan.map(|pan| pan.clamp(-1.0, 1.0)),
         bands,
         ride: Vec::new(),
         remarks,
@@ -574,6 +602,8 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         starts,
         power,
         spectrum,
+        narrow: narrow(&audio),
+        lean: lean(&audio),
     };
     Ok((track, audio))
 }
@@ -999,38 +1029,136 @@ fn rides(tracks: &[Track], options: &Options, length: usize) -> Vec<Vec<f64>> {
     rides
 }
 
-/// Puts the tracks that can leave the middle left and right, role by role, the loudest first and
-/// each on the lighter side, so that the two sides weigh the same.
-fn spread(tracks: &mut [Track]) {
-    let (mut left, mut right) = (0.0, 0.0);
-    for role in Role::ALL {
-        let width = Rules::width(role);
-        let mut members: Vec<usize> = (0..tracks.len())
-            .filter(|&index| {
-                let track = &tracks[index];
-                track.sounds() && track.role == role && track.channels == 1 && track.centroid >= Rules::CENTRE_BELOW
-            })
-            .collect();
-        if width == 0.0 || members.is_empty() {
-            continue;
-        }
-        let weight = |track: &Track| gain(track.filtered_loudness() + track.volume_db);
-        members.sort_by(|&a, &b| weight(&tracks[b]).total_cmp(&weight(&tracks[a])));
-        // A track alone in its role does not go as far out as a pair.
-        let reach = if members.len() == 1 { width * 0.6 } else { width };
-        for (rank, index) in members.iter().copied().enumerate() {
-            // Each pair a little further in than the one before.
-            let position = reach * (1.0 - 0.25 * (rank / 2) as f64).max(0.4);
-            let position = (position * 20.0).round() / 20.0;
-            let weight = weight(&tracks[index]) * position;
-            if left <= right {
-                tracks[index].pan = -position;
-                left += weight;
+/// Whether the two channels of a file carry nearly the same sound.
+fn narrow(audio: &Audio) -> bool {
+    let [left, right] = audio.channels.as_slice() else {
+        return true;
+    };
+    let (mut shared, mut apart) = (0.0, 0.0);
+    for (&l, &r) in left.iter().zip(right) {
+        let (l, r) = (l as f64, r as f64);
+        shared += (l + r) * (l + r);
+        apart += (l - r) * (l - r);
+    }
+    apart <= shared * Rules::NARROW
+}
+
+/// Where the sound of a file of two channels leans, by the power of each: −1 if it is all on the
+/// left, 1 if it is all on the right.
+fn lean(audio: &Audio) -> f64 {
+    let [left, right] = audio.channels.as_slice() else {
+        return 0.0;
+    };
+    let power = |channel: &[f32]| channel.iter().map(|&x| x as f64 * x as f64).sum::<f64>();
+    let (left, right) = (power(left), power(right));
+    if left + right > 0.0 {
+        (right - left) / (left + right)
+    } else {
+        0.0
+    }
+}
+
+/// The share of the power of a track under the range the ear places.
+fn low_share(track: &Track) -> f64 {
+    let bands = totals(&track.spectrum);
+    let low: f64 = bands
+        .iter()
+        .enumerate()
+        .filter(|(band, _)| spectrum::centre(*band) < Rules::CENTRE_BELOW)
+        .map(|(_, power)| power)
+        .sum();
+    let all: f64 = bands.iter().sum();
+    if all > 0.0 {
+        low / all
+    } else {
+        1.0
+    }
+}
+
+/// Places the tracks between left and right by what their spectra contend for.
+///
+/// The roles that hold the middle stay there, with what is mostly low and what is already wide.
+/// The others are placed one by one, the loudest first, each on the side where it covers less of
+/// what already plays, band by band: two tracks that share a range end up apart, whatever their
+/// roles. Where neither side is clearer, the track goes to the one that carries less. A wide
+/// file that already leans to a side counts there, so that the others answer it. A pan that was
+/// asked for is kept as it is, and the others are placed around it. With `free` unset, only the
+/// pans asked for are applied.
+fn spread(tracks: &mut [Track], free: bool) {
+    // What a track brings to a side, band by band, above the range the ear does not place.
+    let heard = |track: &Track| {
+        let mut bands = totals(&track.spectrum);
+        let fader = gain(track.volume_db);
+        for (band, power) in bands.iter_mut().enumerate() {
+            *power *= if spectrum::centre(band) < Rules::CENTRE_BELOW {
+                0.0
             } else {
-                tracks[index].pan = position;
-                right += weight;
-            }
+                fader
+            };
         }
+        bands
+    };
+    let mut sides = [[0.0f64; BANDS]; 2];
+    let lean = |sides: &mut [[f64; BANDS]; 2], bands: &[f64; BANDS], pan: f64| {
+        for (sum, power) in sides[usize::from(pan > 0.0)].iter_mut().zip(bands) {
+            *sum += power * pan.abs();
+        }
+    };
+    let placeable = |track: &Track| {
+        track.sounds()
+            && track.given_pan.is_none()
+            && track.narrow
+            && Rules::width(track.role) > 0.0
+            && low_share(track) < Rules::MOSTLY_LOW
+    };
+    for track in tracks.iter_mut() {
+        track.pan = track.given_pan.unwrap_or(0.0);
+        // What stays where it is weighs where it is heard: at the pan asked for, or where a wide
+        // file leans by itself.
+        let stands = if track.given_pan.is_some() {
+            track.pan
+        } else {
+            track.lean
+        };
+        if track.sounds() && stands != 0.0 && !(free && placeable(track)) {
+            lean(&mut sides, &heard(track), stands);
+        }
+    }
+    if !free {
+        return;
+    }
+    let weight = |track: &Track| gain(track.filtered_loudness() + track.volume_db);
+    let mut order: Vec<usize> = (0..tracks.len()).filter(|&index| placeable(&tracks[index])).collect();
+    order.sort_by(|&a, &b| weight(&tracks[b]).total_cmp(&weight(&tracks[a])));
+    // A track with nothing to stand against does not go as far out.
+    let alone = order.len() == 1 && sides.iter().flatten().all(|&power| power == 0.0);
+    for (place, &index) in order.iter().enumerate() {
+        let role = tracks[index].role;
+        let rank = order[..place]
+            .iter()
+            .filter(|&&other| tracks[other].role == role)
+            .count();
+        let reach = Rules::width(role) * if alone { 0.6 } else { 1.0 };
+        // Each pair of a role a little further in than the one before.
+        let position = reach * (1.0 - 0.25 * (rank / 2) as f64).max(0.4);
+        let position = (position * 20.0).round() / 20.0;
+        let bands = heard(&tracks[index]);
+        let covered = |side: usize| -> f64 {
+            bands
+                .iter()
+                .zip(&sides[side])
+                .map(|(own, there)| (own * position).min(*there))
+                .sum()
+        };
+        let carried = |side: usize| -> f64 { sides[side].iter().sum() };
+        let (left, right) = (covered(0), covered(1));
+        let to_right = if (left - right).abs() > Rules::CLEARER * left.max(right) {
+            right < left
+        } else {
+            carried(1) < carried(0)
+        };
+        tracks[index].pan = if to_right { position } else { -position };
+        lean(&mut sides, &bands, tracks[index].pan);
     }
 }
 
@@ -1306,9 +1434,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     // cuts in.
     balance(&mut tracks);
     // The pans first, as the balance leaves them: what is to a side covers the middle less.
-    if options.pan {
-        spread(&mut tracks);
-    }
+    spread(&mut tracks, options.pan);
     if options.masking || options.build_up {
         let before: Vec<usize> = tracks.iter().map(|track| track.bands.len()).collect();
         let room = options.masking && make_room(&mut tracks);
@@ -1368,8 +1494,20 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
         }
     }
 
+    spread(&mut tracks, options.pan);
+    // Why a track that could have left the middle did not.
     if options.pan {
-        spread(&mut tracks);
+        for track in &mut tracks {
+            if !track.sounds() || track.given_pan.is_some() || Rules::width(track.role) == 0.0 {
+                continue;
+            }
+            if !track.narrow && track.lean.abs() >= Rules::LEANS {
+                let db = 10.0 * ((1.0 + track.lean) / (1.0 - track.lean).max(1e-6)).log10();
+                track.remarks.push(Remark::Leans(half(db)));
+            } else if track.narrow && low_share(track) >= Rules::MOSTLY_LOW {
+                track.remarks.push(Remark::KeptLow(low_share(track)));
+            }
+        }
     }
 
     // The mix is rendered once, the lead vocals apart from the rest. What is heard then has the
@@ -1477,6 +1615,7 @@ mod tests {
                 path,
                 role: roles::from_name(name),
                 near: false,
+                pan: None,
             }
         }
 
@@ -1600,6 +1739,62 @@ mod tests {
         assert!(by_name(&mix, "HiHat").pan != 0.0 && by_name(&mix, "Choeurs").pan != 0.0);
         // Hit records keep their two sides within 0.8 dB of each other (Pestana and Reiss).
         assert!(mix.is.left_over_right.abs() < 0.8, "{}", mix.is.left_over_right);
+    }
+
+    #[test]
+    fn tracks_that_share_a_range_go_to_opposite_sides_and_a_pan_asked_for_is_kept() {
+        let folder = Folder::new("sides");
+        let rate = 48_000;
+        let note = |frequency: f64, level: f64| -> Vec<f32> {
+            (0..rate * 6)
+                .map(|n| {
+                    let t = n as f64 / rate as f64;
+                    let swell = 0.6 + 0.4 * (std::f64::consts::TAU * 1.5 * t).sin();
+                    (level * swell * (std::f64::consts::TAU * frequency * t).sin()) as f32
+                })
+                .collect()
+        };
+        let mono = |frequency: f64, level: f64| Audio {
+            channels: vec![note(frequency, level)],
+            rate,
+        };
+        // A wide file that leans to the right: its right side is the louder, and differs.
+        let wide = Audio {
+            channels: vec![note(660.0, 0.1), note(700.0, 0.3)],
+            rate,
+        };
+        let sources = |pan: Option<f64>| {
+            let mut sources = vec![
+                folder.add("Guitare haute", &mono(680.0, 0.2)),
+                folder.add("Guitare grave", &mono(300.0, 0.2)),
+                folder.add("Synth large", &wide),
+            ];
+            sources[1].pan = pan;
+            sources
+        };
+        let mix_of = |pan| mix(&sources(pan), &Options::default()).unwrap();
+        let free = mix_of(None);
+        // The wide file stays as it is; the guitar in its range goes away from where it leans,
+        // and the other guitar, which shares nothing with either, to the lighter side.
+        assert_eq!(by_name(&free, "Synth").pan, 0.0);
+        assert!(by_name(&free, "haute").pan < 0.0, "{}", by_name(&free, "haute").pan);
+        assert!(by_name(&free, "grave").pan != 0.0);
+        // Asked for on the left, the low guitar is there exactly, and the rest is unchanged.
+        let asked = mix_of(Some(-0.35));
+        assert_eq!(by_name(&asked, "grave").pan, -0.35);
+        assert_eq!(by_name(&asked, "grave").given_pan, Some(-0.35));
+        assert!(by_name(&asked, "haute").pan < 0.0);
+        // With the pans off, only the one asked for is applied.
+        let only = mix(
+            &sources(Some(0.5)),
+            &Options {
+                pan: false,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(by_name(&only, "grave").pan, 0.5);
+        assert_eq!(by_name(&only, "haute").pan, 0.0);
     }
 
     #[test]
@@ -1914,6 +2109,7 @@ mod tests {
             path: folder.0.join("absent.wav"),
             role: Role::Other,
             near: false,
+            pan: None,
         }];
         assert!(matches!(
             mix(&missing, &Options::default()),
