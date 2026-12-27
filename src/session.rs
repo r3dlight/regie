@@ -435,6 +435,30 @@ impl Session {
                 added.push((preset.clone(), Added::Bytes(plugin.preset.clone())));
             }
         }
+        // A muted track stays muted: automation of its mute button would switch it back on as
+        // soon as the song plays, whatever the button says when the project opens.
+        let mut held = Vec::new();
+        root.walk(&mut |element| {
+            if element.name == "Mute" && element.attr("value") == Some("true") {
+                held.extend(element.attr("id").map(str::to_string));
+            }
+        });
+        let unmutes = |element: &Element| {
+            element.name == "Points"
+                && element
+                    .child("Target")
+                    .and_then(|target| target.attr("parameter"))
+                    .is_some_and(|parameter| held.iter().any(|id| id == parameter))
+        };
+        fn drop_where(element: &mut Element, test: &dyn Fn(&Element) -> bool) {
+            element.children.retain(|child| !test(child));
+            for child in &mut element.children {
+                drop_where(child, test);
+            }
+        }
+        if let Some(arrangement) = root.child_mut("Arrangement") {
+            drop_where(arrangement, &unmutes);
+        }
         // What sat on the master was part of the old mix: switched off, and kept to compare.
         let master = |element: &Element| element.name == "Channel" && element.attr("role") == Some("master");
         if let Some(devices) = root.find_mut(&master).and_then(|channel| channel.child_mut("Devices")) {
@@ -684,6 +708,8 @@ mod tests {
         <Points unit="linear" id="id58"><Target parameter="id7"/><RealPoint time="0.0" value="0.3" interpolation="linear"/></Points>
       </Lanes>
       <Lanes track="id10" id="id60">
+        <Points id="id69"><Target parameter="id14"/><BoolPoint time="0.0" value="false"/></Points>
+        <Points unit="linear" id="id70"><Target parameter="id16"/><RealPoint time="0.0" value="0.6" interpolation="linear"/></Points>
         <Clips id="id61">
           <Clip time="0.0" duration="12.0" contentTimeUnit="beats" playStart="0.0">
             <Audio algorithm="raw" channels="1" duration="6.0" sampleRate="48000" id="id62"><File path="audio/old.wav"/></Audio>
@@ -817,9 +843,12 @@ mod tests {
                 targets.push(element.attr("parameter").unwrap_or_default());
             }
         });
-        assert!(targets.contains(&"id7"), "{targets:?}");
+        // The muted take keeps the automation of its fader, but not the one that would have
+        // switched its mute off as soon as the song played.
+        assert!(targets.contains(&"id7") && targets.contains(&"id16"), "{targets:?}");
+        assert!(!targets.contains(&"id14"), "{targets:?}");
         assert!(
-            targets.iter().all(|target| matches!(*target, "id7" | "id34")),
+            targets.iter().all(|target| matches!(*target, "id7" | "id34" | "id16")),
             "{targets:?}"
         );
         // The master keeps its device, switched off.
