@@ -37,6 +37,10 @@ pub struct Options {
     pub filters: bool,
     pub masking: bool,
     pub pan: bool,
+    /// Whether the tracks that belong behind are made a little duller, and the bands where
+    /// several tracks pile up are thinned.
+    pub depth: bool,
+    pub build_up: bool,
     /// Where the highest peak of the mix is put, in dBFS.
     pub peak_db: f64,
     /// Tempo of the song, for the grid the voices are put on.
@@ -62,6 +66,8 @@ impl Default for Options {
             filters: true,
             masking: true,
             pan: true,
+            depth: false,
+            build_up: false,
             peak_db: -6.0,
             bpm: 120.0,
             align: 0.0,
@@ -82,6 +88,8 @@ impl Options {
             align: 0.5,
             plugins: chain::AVAILABLE,
             tune: 0.5,
+            depth: true,
+            build_up: true,
             ..Self::default()
         }
     }
@@ -180,6 +188,35 @@ impl Rules {
     /// Tracks whose weight sits under this frequency stay in the middle, in hertz (Perez-Gonzalez
     /// and Reiss, DAFx-07; Mansbridge, Finn and Reiss, AES 133, 2012).
     pub const CENTRE_BELOW: f64 = 200.0;
+
+    /// How much less a track covers another for being elsewhere between the speakers, in
+    /// decibels, when one is hard to a side and the other in the middle. That a sound masks less
+    /// from another direction is well established; this figure for a pair of speakers is a
+    /// choice.
+    pub const APART: f64 = 3.0;
+
+    /// The top of a track that belongs behind is turned down by this much above
+    /// [`Rules::DULL_ABOVE`], in decibels: far sounds are duller, and what is duller is heard
+    /// further back. Only the backing vocals and the keys are put behind; without a reverb,
+    /// which Régie does not place, this and the level are all the depth there is. Choices.
+    pub fn behind(role: Role) -> f64 {
+        match role {
+            Role::Backing => 1.5,
+            Role::Keys | Role::Other => 1.0,
+            _ => 0.0,
+        }
+    }
+    pub const DULL_ABOVE: f64 = 8_000.0;
+
+    /// A band of the mix piles up when it stands this far above the bands around it, in
+    /// decibels, with at least two tracks each bringing a quarter of it. The track that matters
+    /// least there is cut by half of what goes over, [`Rules::THINNEST`] at most. Choices.
+    pub const PILE: f64 = 4.0;
+    pub const PILE_SHARE: f64 = 0.25;
+    pub const THINNEST: f64 = 2.0;
+    /// Where piles are looked for, in hertz: under it the bass and the kick drum are alone and
+    /// meant to stand out, above it there is little but air.
+    pub const PILE_BAND: (f64, f64) = (120.0, 6_000.0);
 
     /// How far from the middle a role is put, 0 to 1. Zero keeps it there: kick, snare, bass and
     /// lead vocal are "the back-bone" of a mix and stay in the middle (Pestana and Reiss). The
@@ -491,6 +528,13 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
             bands.push(Band::HighPass { frequency });
         }
     }
+    if options.depth && loudness.is_some() && Rules::behind(role) > 0.0 {
+        bands.push(Band::Shelf {
+            frequency: Rules::DULL_ABOVE,
+            gain_db: -Rules::behind(role),
+            high: true,
+        });
+    }
     let (power, spectrum) = if bands.is_empty() {
         (raw_power, raw_spectrum)
     } else {
@@ -649,6 +693,8 @@ fn make_room(tracks: &mut [Track]) -> bool {
                 let Some((frequency, level)) = worst(protected, masker, range) else {
                     continue;
                 };
+                // What plays elsewhere between the speakers covers less.
+                let level = level - Rules::APART * (masker.pan - protected.pan).abs();
                 // Half of what goes over the margin is taken off: the rest is the arrangement.
                 let cut = half(((level - Rules::MASKING_MARGIN) * 0.5).min(Rules::DEEPEST_CUT));
                 if cut >= 1.0 {
@@ -668,6 +714,77 @@ fn make_room(tracks: &mut [Track]) -> bool {
                     }
                 }
             }
+        }
+    }
+    for (index, band) in &cuts {
+        tracks[*index].bands.push(*band);
+    }
+    !cuts.is_empty()
+}
+
+/// How much a role matters in the middle of the spectrum: the higher, the later it is cut.
+fn standing(role: Role) -> u8 {
+    match role {
+        Role::Lead => 5,
+        Role::Snare | Role::Kick => 4,
+        Role::Bass | Role::Drums => 3,
+        Role::Guitar | Role::Backing => 2,
+        Role::Keys | Role::Other => 1,
+    }
+}
+
+/// Thins the bands where several tracks pile up: the one that matters least there gets a cut.
+/// Returns whether anything was cut.
+fn thin_out(tracks: &mut [Track]) -> bool {
+    let sounding: Vec<usize> = (0..tracks.len()).filter(|&index| tracks[index].sounds()).collect();
+    let shares: Vec<[f64; BANDS]> = sounding
+        .iter()
+        .map(|&index| {
+            let mut total = totals(&tracks[index].spectrum);
+            for band in &mut total {
+                *band *= gain(tracks[index].volume_db);
+            }
+            total
+        })
+        .collect();
+    let level: Vec<f64> = (0..BANDS)
+        .map(|band| db(shares.iter().map(|share| share[band]).sum::<f64>()))
+        .collect();
+    let mut cuts: Vec<(usize, Band)> = Vec::new();
+    for band in 3..BANDS - 3 {
+        if !(Rules::PILE_BAND.0..=Rules::PILE_BAND.1).contains(&spectrum::centre(band)) {
+            continue;
+        }
+        // The bands around, an octave either side, the nearest two left out.
+        let around = [band - 3, band - 2, band + 2, band + 3];
+        let over =
+            level[band] - around.iter().map(|&other| level[other]).sum::<f64>() / around.len() as f64 - Rules::PILE;
+        let whole: f64 = shares.iter().map(|share| share[band]).sum();
+        let mut bringing: Vec<usize> = (0..sounding.len())
+            .filter(|&n| shares[n][band] >= Rules::PILE_SHARE * whole)
+            .collect();
+        if over <= 0.0 || bringing.len() < 2 {
+            continue;
+        }
+        bringing.sort_by_key(|&n| standing(tracks[sounding[n]].role));
+        let index = sounding[bringing[0]];
+        let cut = half((over * 0.5).min(Rules::THINNEST));
+        // One such cut for a track, and none where it has been cut already.
+        let near = |frequency: f64| (frequency / spectrum::centre(band)).log2().abs() < 0.5;
+        let taken = tracks[index]
+            .bands
+            .iter()
+            .any(|old| matches!(old, Band::Bell { frequency, .. } if near(*frequency)))
+            || cuts.iter().any(|(at, _)| *at == index);
+        if cut >= 1.0 && tracks[index].role != Role::Lead && !taken {
+            cuts.push((
+                index,
+                Band::Bell {
+                    frequency: spectrum::centre(band).round(),
+                    q: Rules::CUT_Q,
+                    gain_db: -cut,
+                },
+            ));
         }
     }
     for (index, band) in &cuts {
@@ -1101,6 +1218,13 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
             bands.push(Band::HighPass { frequency });
         }
     }
+    if options.depth && Rules::behind(track.role) > 0.0 {
+        bands.push(Band::Shelf {
+            frequency: Rules::DULL_ABOVE,
+            gain_db: -Rules::behind(track.role),
+            high: true,
+        });
+    }
     bands.extend(tone);
     let heard = as_heard(&audio, &bands);
     track.power = loudness::weighted_power(&heard, audio.rate, Measure::TRACK);
@@ -1181,9 +1305,15 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     // The balance, room for the voice and for the kick drum, and the balance again with the
     // cuts in.
     balance(&mut tracks);
-    if options.masking {
+    // The pans first, as the balance leaves them: what is to a side covers the middle less.
+    if options.pan {
+        spread(&mut tracks);
+    }
+    if options.masking || options.build_up {
         let before: Vec<usize> = tracks.iter().map(|track| track.bands.len()).collect();
-        if make_room(&mut tracks) {
+        let room = options.masking && make_room(&mut tracks);
+        let thinned = options.build_up && thin_out(&mut tracks);
+        if room || thinned {
             let changed: Vec<bool> = tracks
                 .iter()
                 .zip(before)
@@ -1655,6 +1785,97 @@ mod tests {
         let mix = super::mix(&folder.song(24.0), &wrong).unwrap();
         assert!(!mix.grid.unwrap().trusted());
         assert!(mix.tracks.iter().all(|track| track.aligned.is_none()));
+    }
+
+    /// Hiss with a note of 500 Hz standing out of it.
+    fn hiss_and_note(seed: u32) -> Audio {
+        let mut seed = seed;
+        let channel = (0..12 * 48_000)
+            .map(|n| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let hiss = ((seed >> 8) as f64 / (1u32 << 23) as f64 - 1.0) * 0.05;
+                (hiss + 0.2 * (std::f64::consts::TAU * 500.0 * n as f64 / 48_000.0).sin()) as f32
+            })
+            .collect();
+        Audio {
+            channels: vec![channel],
+            rate: 48_000,
+        }
+    }
+
+    #[test]
+    fn where_two_tracks_pile_up_the_one_that_matters_less_is_thinned() {
+        let folder = Folder::new("pile");
+        let sources = vec![
+            folder.add("Guitare", &hiss_and_note(1)),
+            folder.add("Piano", &hiss_and_note(2)),
+        ];
+        let options = Options {
+            build_up: true,
+            depth: true,
+            ..Options::default()
+        };
+        let mix = mix(&sources, &options).unwrap();
+        let cuts = |name: &str| -> Vec<(f64, f64)> {
+            by_name(&mix, name)
+                .bands
+                .iter()
+                .filter_map(|band| match *band {
+                    Band::Bell { frequency, gain_db, .. } => Some((frequency, gain_db)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(cuts("Guitare").is_empty(), "{:?}", cuts("Guitare"));
+        let piano = cuts("Piano");
+        assert_eq!(piano.len(), 1, "{piano:?}");
+        assert!(
+            (piano[0].0 - 500.0).abs() < 30.0 && (-Rules::THINNEST..=-1.0).contains(&piano[0].1),
+            "{piano:?}"
+        );
+        // The keys belong behind: their top is turned down; the guitar's is not.
+        let dulled = |name: &str| {
+            by_name(&mix, name)
+                .bands
+                .iter()
+                .any(|band| matches!(band, Band::Shelf { high: true, .. }))
+        };
+        assert!(dulled("Piano") && !dulled("Guitare"));
+        // Without being asked, neither is done.
+        let plain = super::mix(&sources, &Options::default()).unwrap();
+        assert!(plain
+            .tracks
+            .iter()
+            .all(|track| track.bands.iter().all(|band| matches!(band, Band::HighPass { .. }))));
+    }
+
+    #[test]
+    fn a_track_to_one_side_covers_the_voice_less_than_in_the_middle() {
+        let folder = Folder::new("apart");
+        let song = folder.song(18.0);
+        let cut_on = |options: &Options, name: &str| -> f64 {
+            let mix = mix(&song, options).unwrap();
+            by_name(&mix, name)
+                .bands
+                .iter()
+                .filter_map(|band| match *band {
+                    Band::Bell { gain_db, .. } => Some(gain_db),
+                    _ => None,
+                })
+                .sum()
+        };
+        let centred = Options {
+            pan: false,
+            ..Options::default()
+        };
+        // The guitars go to the sides: with the pans on, they are cut less deeply.
+        let guitar = "05 Guitare rythmique";
+        assert!(
+            cut_on(&Options::default(), guitar) > cut_on(&centred, guitar),
+            "{} {}",
+            cut_on(&Options::default(), guitar),
+            cut_on(&centred, guitar)
+        );
     }
 
     #[test]

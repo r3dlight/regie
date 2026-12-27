@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Régie
+GenericName=Mix assistant
+GenericName[fr]=Assistant de mixage
+Comment=Proposes a mix from the stems of a song
+Comment[fr]=Propose un mix à partir des pistes d'un morceau
+Exec=regie-gui %F
+Icon=regie
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=regie

@@ -51,9 +51,9 @@ struct Columns {
 impl Columns {
     fn for_width(width: f32) -> Self {
         let free = (width - 14.0 - ROLE_WIDTH - PAN_WIDTH - REMOVE_WIDTH).max(540.0);
-        let name = (free * 0.27).clamp(140.0, 340.0);
-        let fader = (free * 0.25).clamp(140.0, 230.0);
-        let filters = (free * 0.25).clamp(130.0, 250.0);
+        let name = (free * 0.24).clamp(140.0, 340.0);
+        let fader = (free * 0.2).clamp(140.0, 230.0);
+        let filters = (free * 0.36).clamp(130.0, 460.0);
         Self {
             name,
             fader,
@@ -776,10 +776,14 @@ impl App {
                         Some(track) => {
                             fader(ui, lang, track.volume_db, tint, columns.fader);
                             pan(ui, lang, track.pan, tint);
-                            let layout = Layout::left_to_right(Align::Center).with_main_wrap(true);
-                            ui.allocate_ui_with_layout(vec2(columns.filters, ROW_HEIGHT), layout, |ui| {
-                                ui.set_min_size(vec2(columns.filters, ROW_HEIGHT));
-                                ui.set_max_width(columns.filters);
+                            let layout = Layout::left_to_right(Align::Center);
+                            // The chips stay in their column: what does not fit is cut off, and each
+                            // still says what it is under the pointer.
+                            let (rect, _) = ui.allocate_exact_size(vec2(columns.filters, ROW_HEIGHT), Sense::hover());
+                            let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+                            cell.set_clip_rect(rect.shrink2(vec2(2.0, 0.0)).intersect(ui.clip_rect()));
+                            {
+                                let ui = &mut cell;
                                 ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
                                 if track.bands.is_empty() && track.devices.is_empty() {
                                     ui.label(dim("–"));
@@ -833,7 +837,7 @@ impl App {
                                         )),
                                     };
                                 }
-                            });
+                            }
                             ride(
                                 ui,
                                 lang,
@@ -885,7 +889,6 @@ impl App {
     fn decisions(&mut self, ui: &mut Ui) {
         let lang = self.lang;
         let mut changed = false;
-        let narrow = ui.available_width() < 1010.0;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(14.0, 6.0);
             let mut toggle = |ui: &mut Ui, value: &mut bool, text: &str, hint: &str| {
@@ -905,8 +908,8 @@ impl App {
                 &mut self.options.masking,
                 lang.pick("Place pour la voix", "Room for the vocal"),
                 lang.pick(
-                    "Une coupe de 3 dB au plus sur les pistes qui couvrent la voix entre 300 Hz et 5 kHz ; de même sur la basse face à la grosse caisse.",
-                    "A cut of 3 dB at most on the tracks that cover the vocal between 300 Hz and 5 kHz; the same on the bass against the kick drum.",
+                    "Une coupe de 3 dB au plus sur les pistes qui couvrent la voix entre 300 Hz et 5 kHz, moins si elles sont sur un côté ; de même sur la basse face à la grosse caisse.",
+                    "A cut of 3 dB at most on the tracks that cover the vocal between 300 Hz and 5 kHz, less if they sit to one side; the same on the bass against the kick drum.",
                 ),
             );
             toggle(
@@ -918,9 +921,25 @@ impl App {
                     "Kick, snare, bass and vocal in the middle; the rest spread so that both sides weigh the same.",
                 ),
             );
-            if narrow {
-                ui.end_row();
-            }
+            toggle(
+                ui,
+                &mut self.options.build_up,
+                lang.pick("Accumulations", "Pile-ups"),
+                lang.pick(
+                    "Là où plusieurs pistes s'empilent dans la même bande et la font dépasser de ses voisines, celle qui compte le moins y est coupée de 2 dB au plus.",
+                    "Where several tracks pile up in the same band and make it stand above its neighbours, the one that matters least there is cut by 2 dB at most.",
+                ),
+            );
+            toggle(
+                ui,
+                &mut self.options.depth,
+                lang.pick("Profondeur", "Depth"),
+                lang.pick(
+                    "Les chœurs et les claviers passent derrière : leur aigu est baissé de 1 à 1,5 dB au-dessus de 8 kHz. Sans réverbération, que Régie ne pose pas, c'est avec le niveau toute la profondeur qu'il y a.",
+                    "The backing vocals and the keys go behind: their top is turned down by 1 to 1.5 dB above 8 kHz. Without a reverb, which Régie does not place, this and the level are all the depth there is.",
+                ),
+            );
+            if ui.available_size_before_wrap().x < 330.0 { ui.end_row(); }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(dim(lang.pick("Suivi du fader", "Fader moves")).size(13.0)).on_hover_text(lang.pick(
@@ -937,6 +956,7 @@ impl App {
                     changed = true;
                 }
             });
+            if ui.available_size_before_wrap().x < 340.0 { ui.end_row(); }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(dim(lang.pick("Crête du mix", "Peak of the mix")).size(13.0)).on_hover_text(lang.pick(
@@ -957,6 +977,7 @@ impl App {
             ui.spacing_mut().slider_width = 84.0;
             let share = |ui: &mut Ui, value: &mut f64, most: f64, least: f64, text: &str, hint: &str| -> bool {
                 let mut moved = false;
+                if ui.available_size_before_wrap().x < 270.0 { ui.end_row(); }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(dim(text).size(13.0)).on_hover_text(hint);
@@ -991,10 +1012,12 @@ impl App {
                     "The vocals are cut at the silences and each piece slides towards the nearest line of the grid, this share of the way. The grid is read from the other tracks at the tempo given below; if they do not sit on it, nothing is moved.",
                 ),
             );
+            if ui.available_size_before_wrap().x < 110.0 { ui.end_row(); }
             if let Some(per_beat) = segmented(ui, self.options.per_beat, &[(2, "1/8"), (4, "1/16")]) {
                 self.options.per_beat = per_beat;
                 changed = true;
             }
+            if ui.available_size_before_wrap().x < 100.0 { ui.end_row(); }
             let plugins = ui
                 .add_enabled(regie::chain::AVAILABLE, egui::Checkbox::new(&mut self.options.plugins, "Plugins"))
                 .on_hover_text(lang.pick(
@@ -1003,6 +1026,7 @@ impl App {
                 ));
             changed |= plugins.changed();
             if self.options.plugins {
+                if ui.available_size_before_wrap().x < 210.0 { ui.end_row(); }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(dim(lang.pick("Voix", "Vocals")).size(13.0)).on_hover_text(lang.pick(

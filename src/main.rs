@@ -37,6 +37,8 @@ Options
       --no-filters        pas de coupe-bas
       --no-eq             pas de coupes pour dégager la voix et la grosse caisse
       --no-pan            tout au centre
+      --no-thin           pas de coupes là où plusieurs pistes s'empilent dans la même bande
+      --no-depth          chœurs et claviers aussi brillants que le reste
       --peak <dB>         crête du mix, en dBFS (−6 par défaut)
       --link              laisse le son où il est au lieu de le copier dans le projet
       --lang fr|en        langue
@@ -74,6 +76,8 @@ Options
       --no-filters        no high-pass filters
       --no-eq             no cuts to make room for the vocal and the kick drum
       --no-pan            everything in the middle
+      --no-thin           no cuts where several tracks pile up in the same band
+      --no-depth          backing vocals and keys as bright as the rest
       --peak <dB>         peak of the mix, in dBFS (−6 by default)
       --link              leaves the sound where it is instead of copying it into the project
       --lang fr|en        language
@@ -226,6 +230,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--no-filters" => parsed.options.filters = false,
             "--no-eq" => parsed.options.masking = false,
             "--no-pan" => parsed.options.pan = false,
+            "--no-depth" => parsed.options.depth = false,
+            "--no-thin" => parsed.options.build_up = false,
             "--link" => parsed.link = true,
             "--demo" => parsed.demo = Some(PathBuf::from(value(arg)?)),
             "--lang" => {

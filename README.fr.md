@@ -2,7 +2,8 @@
 
 *[English](README.md) · Français*
 
-Un outil en ligne de commande pour Linux qui **lit les pistes d'un morceau et propose un mix** :
+Un outil pour Linux, avec une fenêtre et une ligne de commande, qui **lit les pistes d'un morceau
+et propose un mix** :
 un fader et un panoramique pour chaque piste, des coupe-bas, quelques coupes qui dégagent la voix,
 et un suivi du fader qui tient la voix face à ce qui joue derrière elle. Il écrit le résultat dans
 un fichier **DAWproject**, que Bitwig Studio ouvre comme un projet ordinaire : chaque décision est
@@ -16,12 +17,18 @@ mixage, et laisse le goût à la personne qui mixe.
 
 Régie est tout neuf. Ce qui a été vérifié à ce jour :
 
-- Par les tests automatiques (40) : la mesure du volume perçu sur le signal d'essai de l'EBU
+- Par les tests automatiques (56) : la mesure du volume perçu sur le signal d'essai de l'EBU
   Tech 3341 et les coefficients imprimés dans l'UIT-R BS.1770, les filtres, la lecture des
-  fichiers WAV, l'archive, et les décisions sur un morceau synthétique de neuf pistes.
+  fichiers WAV, l'archive, les décisions sur un morceau synthétique de neuf pistes, le calage
+  des voix sur des syllabes synthétiques, et le son à travers Tessiture, Épure et Relief avec
+  l'état écrit pour chacun.
 - Le fichier de projet est valide selon le schéma XML de DAWproject 1.0 (`xmllint`), et son
   archive est lue par `unzip` et par Python.
-- **Il n'a jamais été ouvert dans Bitwig Studio, ni dans aucun autre hôte.** La disposition du
+- La fenêtre a été vérifiée sur des captures d'écran dans les deux langues, jamais par une
+  personne qui s'en sert.
+- **Il n'a jamais été ouvert dans Bitwig Studio, ni dans aucun autre hôte.** En particulier, on
+  ne sait pas encore si l'hôte charge les plugins avec l'état écrit pour eux, ni s'il joue les
+  morceaux d'une voix coupée avec leurs fondus. La disposition du
   fichier suit l'exemple de la spécification et ce qu'un autre convertisseur écrit pour Bitwig,
   mais on ne sait pas encore si l'hôte lit les bandes de l'égaliseur, ni comment il dessine
   l'automation.
@@ -59,12 +66,21 @@ regie --demo /tmp/essai && regie /tmp/essai
 | Option | Effet |
 |---|---|
 | `-o`, `--out <dossier>` | Où écrire. Par défaut : `regie` dans le dossier des pistes. |
-| `--bpm <tempo>` | Tempo du projet, 120 par défaut. Le son n'est pas étiré ; le tempo place l'automation, donc ne le changez pas ensuite dans l'hôte. |
+| `--bpm <tempo>` | Tempo du morceau, 120 par défaut. Le son n'est pas étiré ; le tempo place l'automation, donc ne le changez pas ensuite dans l'hôte. Donné, les voix sont calées. |
+| `--align <%>` | Part du chemin que les voix font vers la grille, 50 par défaut ; 0 pour aucun. |
+| `--grid 8\|16` | Grille du calage : croches ou doubles croches (par défaut). |
+| `--voice <style>` | Traitement des voix : `naturel` (par défaut), `moderne`, `vintage`, `intime`, `parle`. |
+| `--amount <%>` | Dose de ce traitement, 100 par défaut, de 0 à 150. |
+| `--tune <%>` | Part du chemin que les notes font vers leur gamme dans Tessiture, 50 par défaut ; 0 ne pose pas Tessiture. |
+| `--no-plugins` | Ni Tessiture, ni Épure, ni Relief sur les pistes. |
 | `--role <mot>=<rôle>` | Rôle des pistes dont le nom contient ce mot, quand le nom ne le dit pas. Rôles : `voix`, `choeurs`, `kick`, `snare`, `batterie`, `basse`, `guitare`, `claviers`, `autre`. Peut être donnée plusieurs fois. |
-| `--ride lead\|all\|none` | Suivi du fader : sur la voix (par défaut), sur toutes les pistes, ou aucun. |
+| `--ride all\|lead\|none` | Suivi du fader : sur toutes les pistes (par défaut), sur la voix seule, ou aucun. |
+| `--ride-depth <%>` | Ampleur du suivi, 100 par défaut (±3 dB sur la voix, ±1,5 dB ailleurs), de 50 à 200. |
 | `--no-filters` | Pas de coupe-bas. |
 | `--no-eq` | Pas de coupes pour dégager la voix et la grosse caisse. |
 | `--no-pan` | Tout reste au centre. |
+| `--no-thin` | Pas de coupes là où plusieurs pistes s'empilent dans la même bande. |
+| `--no-depth` | Chœurs et claviers aussi brillants que le reste. |
 | `--peak <dB>` | Où placer la plus haute crête du mix, −6 dBFS par défaut. |
 | `--link` | Laisse le son où il est : le projet pointe vers les fichiers au lieu d'en contenir une copie. |
 | `--lang fr\|en` | Langue du rapport. Par défaut : celle du système. |
@@ -78,6 +94,11 @@ caisse`, `Snare`, `OH`, `HiHat`, `Batterie`, `Bass`, `Basse`, `Gtr`, `Guitare`, 
 dit rien donne le rôle « autre », sauf si presque tout le son est sous 180 Hz : la piste est alors
 prise pour une basse, ou pour une grosse caisse si elle arrive par coups brefs, et le rapport
 signale que le rôle a été deviné.
+
+La lecture est tolérante : un mot de rôle est trouvé à côté d'un numéro ou d'un prénom
+(`voix_Philippe`, `Voix2`, `voie2`), et une faute de frappe dans un mot de cinq lettres ou plus
+est pardonnée (`guiatre`, `Vocla`) ; le rapport dit alors que le rôle a été lu sur un mot
+approchant.
 
 **Vérifiez d'abord les rôles dans le rapport.** Tout le reste en découle.
 
@@ -129,6 +150,89 @@ La voix face à son accompagnement, telle que la donne le rapport, est mesurée 
 les voix et le reste sont rendus séparément, et ce qui s'entend a le dernier mot sur le fader de
 la voix.
 
+## Le spectre, les panoramiques et la profondeur
+
+Au-delà des coupes qui dégagent la voix et la grosse caisse :
+
+- **Une piste sur un côté couvre moins le centre.** Les panoramiques sont décidés avant les
+  coupes, et une piste compte jusqu'à 3 dB de moins face à la voix quand elle est tout à fait sur
+  un côté. Qu'un son masque moins depuis une autre direction est établi ; ce chiffre pour deux
+  enceintes est un choix.
+- **Accumulations.** Là où une bande de tiers d'octave du mix, entre 120 Hz et 6 kHz, dépasse de
+  plus de 4 dB les bandes à une octave autour d'elle, avec au moins deux pistes qui en apportent
+  chacune un quart, la piste qui y compte le moins est coupée de la moitié du dépassement, 2 dB
+  au plus, jamais la voix. Des choix.
+- **Profondeur.** Les chœurs et les claviers passent derrière : leur aigu est baissé de 1,5 et
+  1 dB au-dessus de 8 kHz, en plus de leur niveau plus bas. Sans réverbération, que Régie ne pose
+  pas, c'est toute la profondeur qu'il y a.
+
+## La fenêtre
+
+`regie-gui` fait le même travail dans une fenêtre. Déposez-y le dossier des pistes (ou ouvrez-le
+par le bouton) : chaque piste montre son rôle, que vous corrigez dans une liste, son fader, son
+panoramique, ses plugins et ses filtres, et le suivi de son fader au fil du morceau. Les réglages
+tiennent en deux rangées en haut, et chaque changement refait le mix. En bas, **écoutez le mix
+avant et après** au même volume (Espace lance, Tab bascule), donnez le tempo, et écrivez le
+projet. La fenêtre est en français ou en anglais, et « Morceau d'essai » charge le morceau
+synthétique pour l'essayer.
+
+## Les voix calées
+
+Avec un tempo donné (`--bpm`, ou le champ en bas de la fenêtre), les voix sont **coupées à leurs
+silences et chaque morceau glisse vers la ligne la plus proche de la grille**, de la part demandée
+(`--align`, 50 % par défaut), avec un fondu de 5 ms de chaque côté d'une coupe. Dans le projet,
+chaque morceau est un événement de son dans le clip, que vous pouvez encore déplacer.
+
+- Rien n'est étiré. Seul bouge ce qu'un creux profond du niveau sépare de ses voisins : des mots
+  et des phrases, pas les syllabes d'une phrase tenue, qu'un glissement casserait. À l'intérieur
+  d'une phrase, le temps de chaque note se règle dans Tessiture.
+- Un départ déjà à moins de 10 ms de sa ligne est laissé tel quel, et un départ plus loin que
+  35 % du pas (80 ms au plus) est pris pour chanté entre les lignes exprès.
+- La grille n'est pas crue sur parole : son pas vient du tempo, mais la place de ses lignes est
+  lue sur ce que jouent les autres pistes. **Si elles ne jouent pas sur une grille de ce tempo,
+  rien n'est déplacé** et le rapport le dit. Un morceau enregistré sans clic, dont le tempo
+  dérive, est donc laissé tel quel.
+
+## Les plugins, réglés
+
+Régie lie le code de **Tessiture, Épure et Relief** eux-mêmes. Le son d'une piste passe par eux
+ici, avec les réglages qui sont ensuite écrits dans le projet comme plugins CLAP avec leur état :
+ce qui est mesuré et rejoué dans la fenêtre est ce qu'ils font. Dans l'hôte, ils s'ouvrent sur ces
+réglages, à ajuster ou à couper.
+
+- **Voix et chœurs** : Tessiture (les notes sont ramenées vers leur gamme de la part demandée par
+  `--tune` ; la gamme est la gamme majeure, ou sa relative mineure, qui contient au moins neuf
+  dixièmes de ce qui est chanté, sinon tous les demi-tons), puis Épure (bruit, respirations,
+  sifflantes, plosives, bruits de bouche), puis Relief, puis l'égaliseur.
+- **Basse, guitares, claviers** : Relief, seulement si le niveau de la piste varie beaucoup (6 dB
+  pour une basse, 10 dB pour les autres, entre ce qu'il dépasse neuf dixièmes et un dixième du
+  temps).
+- **Batterie** : aucun plugin. Un compresseur réglé à l'aveugle émousserait ses attaques.
+
+Le seuil de Relief est cherché sur le son pour que les moments forts perdent ce qui est demandé,
+et ce que le volume perçu y perd est rendu par le gain de sortie, au demi-décibel.
+
+Un **style de voix** choisit le nettoyage, la compression et la couleur (`--voice`), et `--amount`
+la dose :
+
+| Style | Épure : bruit, respirations, sifflantes | Relief | Égaliseur |
+|---|---|---|---|
+| `naturel` | 6, 4, 4 dB | Velours, 2,5:1, 3 dB retirés | rien |
+| `moderne` | 12, 9, 8 dB | Net, 4:1, 6 dB retirés | −2 dB à 300 Hz, +2 dB à 4 kHz, +3 dB au-dessus de 10 kHz |
+| `vintage` | 6, 6, 6 dB | Vintage, 3:1, 4 dB retirés | +1,5 dB sous 150 Hz, +1,5 dB à 2,5 kHz, −1,5 dB au-dessus de 9 kHz |
+| `intime` | 9, 0, 5 dB | Velours, 3:1, 5 dB retirés, creux remontés de 3 dB | −2 dB à 250 Hz, +2,5 dB au-dessus de 12 kHz |
+| `parle` | 12, 12, 6 dB | Net, 5:1, 7 dB retirés | −2 dB à 250 Hz, +2 dB à 3 kHz |
+
+**Ces chiffres sont des choix de ma part, et aucun n'a été réglé à l'oreille.** C'est un point de
+départ comme en propose une chaîne de voix, pas le résultat de tests d'écoute. Face à une suite
+de voix du commerce, il n'y a ni réverbération, ni délai, ni doublage, ni harmonies, ni
+saturation : aucun de ces plugins ne le fait, et Régie n'écrit pas l'état de plugins qu'il ne
+peut pas faire tourner.
+
+Tessiture ne joue ses corrections que si l'hôte tourne à la fréquence d'échantillonnage du
+fichier, et son état contient toute la prise : un projet grossit d'à peu près la taille de chaque
+fichier de voix.
+
 ## Limites
 
 - **Rien n'est jugé à l'oreille.** L'outil amène un mix là où les mesures le disent équilibré.
@@ -154,11 +258,15 @@ la voix.
 
 ## Installation depuis les sources
 
-Il faut [Rust](https://rustup.rs) 1.88 ou plus récent. Rien d'autre : l'outil n'a pas d'interface
-et ne demande aucune bibliothèque du système.
+Il faut un [Rust](https://rustup.rs) récent (il est compilé avec la 1.100 ; la ligne de commande
+seule, `--no-default-features`, se compile avec la 1.88), les fichiers de développement d'ALSA, de
+X11 et d'OpenGL que demandent les plugins eux-mêmes, et **les sources de Tessiture, d'Épure et de
+Relief dans des dossiers à côté de celui-ci** (`../tessiture`, `../epure`, `../relief`). Sans
+eux, compilez avec `--no-default-features --features gui` : aucun plugin n'est alors lancé ni
+écrit.
 
 ```sh
-cargo install --path .        # place `regie` dans ~/.cargo/bin
+packaging/install.sh          # `regie` et `regie-gui` dans ~/.cargo/bin, et un lanceur dans le menu
 ```
 
 ## Développement

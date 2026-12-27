@@ -2,7 +2,7 @@
 
 *English · [Français](README.fr.md)*
 
-A command-line tool for Linux that **reads the stems of a song and proposes a mix**: a fader and a
+A tool for Linux, with a window and a command line, that **reads the stems of a song and proposes a mix**: a fader and a
 pan for every track, high-pass filters, a few cuts that make room for the vocal, and fader moves
 that hold the vocal against what plays behind it. It writes the result as a **DAWproject** file,
 which Bitwig Studio opens as an ordinary project: every decision is a fader, an equaliser band or
@@ -16,12 +16,17 @@ mixing, and leaves the taste to the person who mixes.
 
 Régie is new. What has been verified so far:
 
-- By the automated tests (40): the loudness measure against the test signal of EBU Tech 3341 and
+- By the automated tests (56): the loudness measure against the test signal of EBU Tech 3341 and
   the coefficients printed in ITU-R BS.1770, the filters, the reading of WAV files, the archive,
-  and the decisions on a synthetic song of nine tracks.
+  the decisions on a synthetic song of nine tracks, the timing of vocals on synthetic syllables,
+  and the sound through Tessiture, Épure and Relief with the state written for each.
 - The project file validates against the XML schema of DAWproject 1.0 (`xmllint`), and its archive
   is read by `unzip` and by Python.
-- **It has never been opened in Bitwig Studio, nor in any other host.** The layout of the file
+- The window was checked on screen captures in both languages, never by a person using it.
+- **It has never been opened in Bitwig Studio, nor in any other host.** In particular, whether the
+  host loads the plugins with the state written for them, and plays the pieces of a cut vocal
+  with their fades, is not known yet.
+- The layout of the file
   follows the example of the specification and what another converter writes for Bitwig, but
   whether the host reads the equaliser bands, and how it draws the automation, is not known yet.
 - **It has only been run on a synthetic song**, made by the tool itself (`--demo`). No real
@@ -57,12 +62,21 @@ regie --demo /tmp/trial && regie /tmp/trial
 | Option | Effect |
 |---|---|
 | `-o`, `--out <folder>` | Where to write. Default: `regie` inside the folder of the stems. |
-| `--bpm <tempo>` | Tempo of the project, 120 by default. The sound is not stretched; the tempo places the automation, so do not change it in the host afterwards. |
+| `--bpm <tempo>` | Tempo of the song, 120 by default. The sound is not stretched; the tempo places the automation, so do not change it in the host afterwards. When it is given, the vocals are put in time. |
+| `--align <%>` | Share of the way the vocals go to the grid, 50 by default; 0 for none. |
+| `--grid 8\|16` | Grid for the timing: eighth or sixteenth notes (the default). |
+| `--voice <style>` | Treatment of the vocals: `natural` (default), `modern`, `vintage`, `intimate`, `spoken`. |
+| `--amount <%>` | How much of that treatment, 100 by default, from 0 to 150. |
+| `--tune <%>` | Share of the way the notes go to their scale in Tessiture, 50 by default; 0 leaves Tessiture out. |
+| `--no-plugins` | No Tessiture, Épure or Relief on the tracks. |
 | `--role <word>=<role>` | Role of the tracks whose name holds this word, when the name does not say it. Roles: `lead`, `backing`, `kick`, `snare`, `drums`, `bass`, `guitar`, `keys`, `other`. Can be given several times. |
-| `--ride lead\|all\|none` | Fader moves: on the lead vocal (default), on every track, or none. |
+| `--ride all\|lead\|none` | Fader moves: on every track (default), on the lead vocal only, or none. |
+| `--ride-depth <%>` | How far the moves go, 100 by default (±3 dB on the vocal, ±1.5 dB elsewhere), from 50 to 200. |
 | `--no-filters` | No high-pass filters. |
 | `--no-eq` | No cuts to make room for the vocal and the kick drum. |
 | `--no-pan` | Everything stays in the middle. |
+| `--no-thin` | No cuts where several tracks pile up in the same band. |
+| `--no-depth` | Backing vocals and keys as bright as the rest. |
 | `--peak <dB>` | Where the highest peak of the mix is put, −6 dBFS by default. |
 | `--link` | Leaves the sound where it is: the project points at the files instead of holding a copy. |
 | `--lang fr\|en` | Language of the report. Default: that of the system. |
@@ -75,6 +89,10 @@ A role is read from the words of the file name, in English or in French: `Kick`,
 ("Lead Guitar" is a guitar), and a backing vocal over a vocal. A name that says nothing gives the
 role "other", unless nearly all of the sound sits under 180 Hz: the track is then taken for a bass,
 or for a kick drum if it comes in short hits, and the report says the role was guessed.
+
+The reading is tolerant: a role word is found next to a number or a name (`voix_Philippe`,
+`Voix2`, `voie2`), and one slip of the finger in a word of five letters or more is forgiven
+(`guiatre`, `Vocla`), in which case the report says the role was read from a near word.
 
 **Check the roles in the report first.** Everything else follows from them.
 
@@ -122,6 +140,84 @@ The vocal against its backing, as given in the report, is measured on the sound 
 the lead vocals and the rest are rendered apart, and what is heard has the last word on the fader
 of the vocal.
 
+## The spectrum, the pans and the depth
+
+Beyond the cuts that make room for the vocal and the kick drum:
+
+- **A track to one side covers the middle less.** The pans are decided before the cuts, and a
+  track counts for up to 3 dB less against the vocal when it is hard to a side. That a sound masks
+  less from another direction is established; this figure for two speakers is a choice.
+- **Pile-ups.** Where a third-octave band of the mix, between 120 Hz and 6 kHz, stands more than
+  4 dB above the bands an octave around it, with at least two tracks each bringing a quarter of
+  it, the track that matters least there is cut by half of what goes over, 2 dB at most, never
+  the lead vocal. Choices.
+- **Depth.** Backing vocals and keys are put behind: their top is turned down by 1.5 and 1 dB
+  above 8 kHz, on top of their lower level. Without a reverb, which Régie does not place, this is
+  all the depth there is.
+
+## The window
+
+`regie-gui` does the same work in a window. Drop the folder of the stems on it (or open it from
+the button): each track shows its role, which you can set right from a list, its fader, its pan,
+its plugins and filters, and the moves of its fader along the song. The settings are in two rows
+at the top, and every change works the mix out again. At the bottom, **play the mix before and
+after** at the same loudness (Space plays, Tab switches), give the tempo, and write the project.
+The window is in French or in English, and "Trial song" loads the synthetic song to try it on.
+
+## Vocals in time
+
+With a tempo given (`--bpm`, or the field at the bottom of the window), the vocals are **cut at
+their silences and each piece slides towards the nearest line of the grid**, by the share asked
+(`--align`, 50 % by default), with a fade of 5 ms on each side of a cut. In the project each piece
+is an event of sound in the clip, which you can move again.
+
+- Nothing is stretched. Only what is separated from its neighbours by a deep dip of the level
+  moves: words and phrases, not the syllables inside a held phrase, which sliding would break.
+  Inside a phrase, the time of each note can be moved in Tessiture.
+- A start already within 10 ms of its line is left alone, and one further than 35 % of the step
+  (80 ms at most) is taken for sung between the lines on purpose.
+- The grid is not taken on trust: its step comes from the tempo, but where its lines fall is read
+  from what the other tracks play. **If they do not play on a grid of that tempo, nothing is
+  moved** and the report says so. A song recorded without a click, whose tempo drifts, is
+  therefore left alone.
+
+## Plugins, set
+
+Régie links the code of **Tessiture, Épure and Relief** themselves. The sound of a track goes
+through them here, with the settings that are then written to the project as CLAP plugins with
+their state: what is measured and played back in the window is what they do. In the host they
+open on those settings, to adjust or to switch off.
+
+- **Lead and backing vocals**: Tessiture (the notes are brought towards their scale by the share
+  asked with `--tune`; the scale is the major one, or its relative minor, that holds at least
+  nine tenths of what is sung, otherwise every semitone), then Épure (noise, breaths, sibilants,
+  pops, mouth clicks), then Relief, then the equaliser.
+- **Bass, guitars, keys**: Relief, only if the level of the track ranges widely (6 dB for a bass,
+  10 dB for the others, between what it is above nine tenths and one tenth of the time).
+- **Drums**: no plugin. A compressor set blind would blunt their attacks.
+
+The threshold of Relief is found on the sound so that the loud moments lose what is asked, and
+what the loudness loses is given back as make-up gain, to the half decibel.
+
+A **vocal style** chooses the cleaning, the compression and the colour (`--voice`), and
+`--amount` how much of it:
+
+| Style | Épure: noise, breaths, sibilants | Relief | Equaliser |
+|---|---|---|---|
+| `natural` | 6, 4, 4 dB | Velvet, 2.5:1, 3 dB off | nothing |
+| `modern` | 12, 9, 8 dB | Clean, 4:1, 6 dB off | −2 dB at 300 Hz, +2 dB at 4 kHz, +3 dB above 10 kHz |
+| `vintage` | 6, 6, 6 dB | Vintage, 3:1, 4 dB off | +1.5 dB below 150 Hz, +1.5 dB at 2.5 kHz, −1.5 dB above 9 kHz |
+| `intimate` | 9, 0, 5 dB | Velvet, 3:1, 5 dB off, valleys up by 3 dB | −2 dB at 250 Hz, +2.5 dB above 12 kHz |
+| `spoken` | 12, 12, 6 dB | Clean, 5:1, 7 dB off | −2 dB at 250 Hz, +2 dB at 3 kHz |
+
+**These figures are choices of mine, and none has been tuned by ear.** They are a starting point
+of the kind a vocal chain offers, not the result of listening tests. Compared with a commercial
+vocal suite, there is no reverb, delay, doubling, harmony or saturation: none of these plugins
+does that, and Régie does not write the state of plugins it cannot run.
+
+Tessiture only plays its corrections if the host runs at the sample rate of the file, and its
+state holds the whole take: a project grows by about the size of each vocal file.
+
 ## Limits
 
 - **Nothing is judged by ear.** The tool brings a mix to where the measures say it is balanced.
@@ -146,11 +242,14 @@ of the vocal.
 
 ## Installation from source
 
-Requirements: [Rust](https://rustup.rs) 1.88 or later. Nothing else: the tool has no interface and
-needs no system library.
+Requirements: a recent [Rust](https://rustup.rs) (it is built with 1.100; the command line alone,
+`--no-default-features`, builds with 1.88), the development files of ALSA, X11 and
+OpenGL that the plugins themselves need, and **the sources of Tessiture, Épure and Relief in
+folders beside this one** (`../tessiture`, `../epure`, `../relief`). Without them, build with
+`--no-default-features --features gui`: no plugin is then run or written.
 
 ```sh
-cargo install --path .        # puts `regie` in ~/.cargo/bin
+packaging/install.sh          # `regie` and `regie-gui` in ~/.cargo/bin, and a launcher in the menu
 ```
 
 ## Development
