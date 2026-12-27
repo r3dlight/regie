@@ -285,7 +285,7 @@ impl Session {
             } else {
                 match render(&archive, &plays, bpm, &mut cache) {
                     Ok(audio) => {
-                        sounds.push((entries.len(), one_sided(audio)));
+                        sounds.push((entries.len(), both_sides(audio)));
                         Standing::Mixed
                     }
                     Err(why) => Standing::Unread(why),
@@ -510,17 +510,23 @@ impl Session {
 /// powers (40 dB).
 const EMPTY_SIDE: f64 = 1e-4;
 
-/// A take recorded on one input of a pair comes as two channels with one empty, and plays on one
-/// speaker. It is kept as the single channel it is, which every host plays in the middle.
-fn one_sided(mut audio: Audio) -> Audio {
-    if let [left, right] = audio.channels.as_slice() {
-        let power = |channel: &[f32]| channel.iter().map(|&x| x as f64 * x as f64).sum::<f64>();
-        let (left, right) = (power(left), power(right));
-        if left < right * EMPTY_SIDE {
-            audio.channels.remove(0);
-        } else if right < left * EMPTY_SIDE {
-            audio.channels.remove(1);
+/// The sound with the same on both sides where it only had one: a file of a single channel, or
+/// a take recorded on one input of a pair, which comes as two channels with one empty and plays
+/// on one speaker. Written as two equal channels, it plays in the middle whatever the host makes
+/// of a file of one channel.
+fn both_sides(mut audio: Audio) -> Audio {
+    let power = |channel: &[f32]| channel.iter().map(|&x| x as f64 * x as f64).sum::<f64>();
+    match audio.channels.as_slice() {
+        [only] => audio.channels = vec![only.clone(), only.clone()],
+        [left, right] => {
+            let (left, right) = (power(left), power(right));
+            if left < right * EMPTY_SIDE {
+                audio.channels[0] = audio.channels[1].clone();
+            } else if right < left * EMPTY_SIDE {
+                audio.channels[1] = audio.channels[0].clone();
+            }
         }
+        _ => {}
     }
     audio
 }
@@ -889,17 +895,20 @@ mod tests {
     }
 
     #[test]
-    fn a_take_on_one_side_of_a_pair_becomes_the_single_channel_it_is() {
+    fn a_sound_on_one_side_only_is_put_on_both() {
         let voice = tone(330.0, 1.0, 0.3).channels.remove(0);
         let quiet: Vec<f32> = voice.iter().map(|x| x * 0.001).collect();
         let pair = |left: &[f32], right: &[f32]| Audio {
             channels: vec![left.to_vec(), right.to_vec()],
             rate: RATE,
         };
-        assert_eq!(one_sided(pair(&quiet, &voice)).channels, std::slice::from_ref(&voice));
-        assert_eq!(one_sided(pair(&voice, &quiet)).channels, std::slice::from_ref(&voice));
+        let both = [voice.clone(), voice.clone()];
+        assert_eq!(both_sides(pair(&quiet, &voice)).channels, both);
+        assert_eq!(both_sides(pair(&voice, &quiet)).channels, both);
+        assert_eq!(both_sides(tone(330.0, 1.0, 0.3)).channels, both);
+        // Two sides that both play are left as they are.
         let half: Vec<f32> = voice.iter().map(|x| x * 0.5).collect();
-        assert_eq!(one_sided(pair(&voice, &half)).channels.len(), 2);
+        assert_eq!(both_sides(pair(&voice, &half)).channels, [voice.clone(), half]);
     }
 
     #[test]
