@@ -7,10 +7,13 @@ description = "Reads the stems of a song and proposes a mix: faders, pans, filte
 license = "GPL-3.0-or-later"
 
 [features]
-default = ["gui"]
+default = ["gui", "plugins"]
 # The window: `regie-gui`. Without it only the command-line tool is built, which needs no
 # system library.
 gui = ["dep:eframe", "dep:rfd", "dep:cpal"]
+# Runs the sound through Tessiture, Épure and Relief and writes them, set, on the tracks. They are
+# looked for beside this folder.
+plugins = ["dep:tessiture", "dep:epure", "dep:relief", "dep:serde_json", "dep:zstd"]
 
 [[bin]]
 name = "regie"
@@ -26,6 +29,11 @@ realfft = "3"
 eframe = { version = "0.31", optional = true, default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
 rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }
 cpal = { version = "0.15", optional = true }
+tessiture = { path = "../tessiture", optional = true, default-features = false }
+epure = { path = "../epure", optional = true, default-features = false }
+relief = { path = "../relief", optional = true, default-features = false }
+serde_json = { version = "1", optional = true }
+zstd = { version = "0.12", optional = true }
 
 [profile.release]
 lto = "thin"

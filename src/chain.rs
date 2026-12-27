@@ -1,0 +1,845 @@
+//! The plugins of a track: which ones it needs, how they are set, and the sound once it has been
+//! through them.
+//!
+//! Nothing here imitates a plugin. The sound goes through the code of Tessiture, Épure and Relief
+//! themselves, with the settings that are then written to the project, so that what is measured
+//! and heard here is what the host plays, as far as the host loads them as they are written.
+//! Without the `plugins` feature nothing is treated and no plugin is written.
+
+use crate::dawproject::Band;
+use crate::roles::Role;
+use crate::wav::Audio;
+
+/// What is wanted of a voice. The figures behind each are choices, written in [`Recipe::of`]:
+/// none comes from a published study, and none has been tuned by ear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// Cleaned and held lightly: the take, tidier.
+    Natural,
+    /// Close, bright and steady, as on a pop record of today.
+    Modern,
+    /// Round, with a compressor that breathes with the phrase.
+    Vintage,
+    /// Very close, the breaths kept, the quiet ends of the phrases brought up.
+    Intimate,
+    /// Speech or rap: firm, every word at the same level.
+    Spoken,
+}
+
+impl Style {
+    pub const ALL: [Style; 5] = [
+        Style::Natural,
+        Style::Modern,
+        Style::Vintage,
+        Style::Intimate,
+        Style::Spoken,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Style::Natural => "natural",
+            Style::Modern => "modern",
+            Style::Vintage => "vintage",
+            Style::Intimate => "intimate",
+            Style::Spoken => "spoken",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Style> {
+        Some(match key {
+            "natural" | "naturel" | "naturelle" => Style::Natural,
+            "modern" | "moderne" | "pop" => Style::Modern,
+            "vintage" | "chaud" | "warm" => Style::Vintage,
+            "intimate" | "intime" | "close" | "proche" => Style::Intimate,
+            "spoken" | "parle" | "parlé" | "rap" | "speech" => Style::Spoken,
+            _ => return None,
+        })
+    }
+}
+
+/// How a compressor reads the level; the three styles of Relief.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    Clean,
+    Velvet,
+    Vintage,
+}
+
+/// How a compressor is asked to work: everything but its threshold, which is found on the sound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Squeeze {
+    pub reading: Reading,
+    pub ratio: f64,
+    pub knee_db: f64,
+    pub attack_ms: f64,
+    pub release_ms: f64,
+    /// Gain taken off the loud moments, in decibels (the mean over the sound, each instant
+    /// counting for the power it carries): the threshold goes where this is what the compressor
+    /// does.
+    pub reduction_db: f64,
+    /// Most gain given to what is under the threshold, in decibels.
+    pub lift_db: f64,
+}
+
+/// What a style does to a voice, at an amount of one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recipe {
+    /// Most that Épure takes off the noise, the breaths, the sibilants and the pops, in decibels,
+    /// and how readily it takes a spike for a mouth click.
+    pub noise_db: f64,
+    pub breath_db: f64,
+    pub sibilance_db: f64,
+    pub pop_db: f64,
+    pub click: f64,
+    pub squeeze: Squeeze,
+    /// The colour of the style, on the equaliser.
+    pub tone: Vec<Band>,
+}
+
+impl Recipe {
+    pub fn of(style: Style) -> Recipe {
+        let bell = |frequency, gain_db, q| Band::Bell { frequency, q, gain_db };
+        let shelf = |frequency, gain_db, high| Band::Shelf {
+            frequency,
+            gain_db,
+            high,
+        };
+        let squeeze = |reading, ratio, knee_db, attack_ms, release_ms, reduction_db, lift_db| Squeeze {
+            reading,
+            ratio,
+            knee_db,
+            attack_ms,
+            release_ms,
+            reduction_db,
+            lift_db,
+        };
+        match style {
+            Style::Natural => Recipe {
+                noise_db: 6.0,
+                breath_db: 4.0,
+                sibilance_db: 4.0,
+                pop_db: 12.0,
+                click: 0.5,
+                squeeze: squeeze(Reading::Velvet, 2.5, 9.0, 15.0, 150.0, 3.0, 0.0),
+                tone: Vec::new(),
+            },
+            Style::Modern => Recipe {
+                noise_db: 12.0,
+                breath_db: 9.0,
+                sibilance_db: 8.0,
+                pop_db: 12.0,
+                click: 0.6,
+                squeeze: squeeze(Reading::Clean, 4.0, 6.0, 5.0, 80.0, 6.0, 0.0),
+                tone: vec![
+                    bell(300.0, -2.0, 1.0),
+                    bell(4_000.0, 2.0, 1.0),
+                    shelf(10_000.0, 3.0, true),
+                ],
+            },
+            Style::Vintage => Recipe {
+                noise_db: 6.0,
+                breath_db: 6.0,
+                sibilance_db: 6.0,
+                pop_db: 12.0,
+                click: 0.5,
+                squeeze: squeeze(Reading::Vintage, 3.0, 9.0, 20.0, 250.0, 4.0, 0.0),
+                tone: vec![
+                    shelf(150.0, 1.5, false),
+                    bell(2_500.0, 1.5, 0.8),
+                    shelf(9_000.0, -1.5, true),
+                ],
+            },
+            Style::Intimate => Recipe {
+                noise_db: 9.0,
+                breath_db: 0.0,
+                sibilance_db: 5.0,
+                pop_db: 12.0,
+                click: 0.6,
+                squeeze: squeeze(Reading::Velvet, 3.0, 9.0, 10.0, 120.0, 5.0, 3.0),
+                tone: vec![bell(250.0, -2.0, 1.0), shelf(12_000.0, 2.5, true)],
+            },
+            Style::Spoken => Recipe {
+                noise_db: 12.0,
+                breath_db: 12.0,
+                sibilance_db: 6.0,
+                pop_db: 12.0,
+                click: 0.6,
+                squeeze: squeeze(Reading::Clean, 5.0, 6.0, 3.0, 60.0, 7.0, 0.0),
+                tone: vec![bell(250.0, -2.0, 1.0), bell(3_000.0, 2.0, 1.0)],
+            },
+        }
+    }
+
+    /// The recipe at another amount: 0 does nothing, 1 is the recipe, up to [`MOST`].
+    pub fn at(mut self, amount: f64) -> Recipe {
+        let amount = amount.clamp(0.0, MOST);
+        let half = |value: f64| (value * amount * 2.0).round() / 2.0;
+        self.noise_db = half(self.noise_db).min(30.0);
+        self.breath_db = half(self.breath_db).min(30.0);
+        self.sibilance_db = half(self.sibilance_db).min(12.0);
+        self.pop_db = half(self.pop_db).min(24.0);
+        self.squeeze.reduction_db = half(self.squeeze.reduction_db);
+        self.squeeze.lift_db = half(self.squeeze.lift_db);
+        for band in &mut self.tone {
+            match band {
+                Band::Bell { gain_db, .. } | Band::Shelf { gain_db, .. } => *gain_db = half(*gain_db),
+                Band::HighPass { .. } => {}
+            }
+        }
+        self.tone.retain(
+            |band| !matches!(band, Band::Bell { gain_db, .. } | Band::Shelf { gain_db, .. } if *gain_db == 0.0),
+        );
+        self
+    }
+}
+
+/// The highest amount of a style.
+pub const MOST: f64 = 1.5;
+
+/// How wide the level of a track must range for a compressor to be put on it, in decibels, and
+/// how the compressor is asked to work then. `None` for the tracks that are left alone: the
+/// drums, whose attacks a compressor set blind would blunt. Choices.
+pub fn need(role: Role) -> Option<(f64, Squeeze)> {
+    let squeeze = |ratio, attack_ms, release_ms, reduction_db| Squeeze {
+        reading: Reading::Velvet,
+        ratio,
+        knee_db: 9.0,
+        attack_ms,
+        release_ms,
+        reduction_db,
+        lift_db: 0.0,
+    };
+    match role {
+        Role::Bass => Some((6.0, squeeze(4.0, 20.0, 120.0, 3.0))),
+        Role::Guitar | Role::Keys | Role::Other => Some((10.0, squeeze(2.5, 20.0, 150.0, 2.0))),
+        Role::Kick | Role::Snare | Role::Drums | Role::Lead | Role::Backing => None,
+    }
+}
+
+/// What a plugin was set to do, for the report.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Summary {
+    /// Tessiture: the scale the notes were read in (its root, 0 for C, or `None` for every
+    /// semitone), the notes found and those that were moved.
+    Tuned {
+        root: Option<u8>,
+        notes: usize,
+        moved: usize,
+        strength: f64,
+    },
+    /// Épure: the most it takes off each thing, in decibels.
+    Cleaned {
+        noise_db: f64,
+        breath_db: f64,
+        sibilance_db: f64,
+    },
+    /// Relief.
+    Compressed {
+        reading: Reading,
+        threshold_db: f64,
+        ratio: f64,
+        /// Gain taken off the loud moments, as measured, in decibels.
+        reduction_db: f64,
+        makeup_db: f64,
+    },
+}
+
+/// A plugin on a track, set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    /// Its CLAP identifier.
+    pub id: &'static str,
+    pub name: &'static str,
+    /// Its state as a `.clap-preset` file.
+    pub preset: Vec<u8>,
+    pub summary: Summary,
+}
+
+/// What was done to a track before it was measured.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Treatment {
+    /// In the order the sound goes through them.
+    pub devices: Vec<Device>,
+    /// Bands for the equaliser, which comes after them.
+    pub tone: Vec<Band>,
+}
+
+/// Whether the plugins are built in.
+pub const AVAILABLE: bool = cfg!(feature = "plugins");
+
+/// How wide the level of a sound ranges while it plays, in decibels: from what it is above nine
+/// tenths of the time to what it is above one tenth, read over 300 ms.
+pub fn range_db(audio: &Audio) -> f64 {
+    let mono = crate::align::mono(&audio.channels);
+    let envelope = crate::align::envelope(&mono, audio.rate);
+    // 300 ms of readings every 5 ms.
+    let window = 60;
+    let mut levels: Vec<f32> = envelope
+        .chunks(window)
+        .map(|chunk| {
+            let power = chunk.iter().map(|db| 10f64.powf(*db as f64 / 10.0)).sum::<f64>() / chunk.len() as f64;
+            (10.0 * power.log10()) as f32
+        })
+        .collect();
+    levels.sort_by(f32::total_cmp);
+    let Some(&top) = levels.last() else { return 0.0 };
+    let playing: Vec<f32> = levels.into_iter().filter(|level| *level > top - 40.0).collect();
+    let at = |share: f64| playing[((playing.len() - 1) as f64 * share).round() as usize];
+    (at(0.9) - at(0.1)) as f64
+}
+
+/// Treats a voice: tuned by Tessiture (`tune` of the way to the scale, 0 for not at all), cleaned
+/// by Épure, held by Relief, then coloured, as the style says.
+#[cfg(feature = "plugins")]
+pub fn voice(audio: &mut Audio, style: Style, amount: f64, tune: f64) -> Treatment {
+    let recipe = Recipe::of(style).at(amount);
+    let mut devices = Vec::new();
+    if tune > 0.0 {
+        devices.extend(real::tune(audio, tune.min(1.0)));
+    }
+    devices.extend(real::clean(audio, &recipe));
+    devices.extend(real::compress(audio, &recipe.squeeze));
+    Treatment {
+        devices,
+        tone: recipe.tone,
+    }
+}
+
+/// Without the plugins, a voice is left as it is.
+#[cfg(not(feature = "plugins"))]
+pub fn voice(_audio: &mut Audio, _style: Style, _amount: f64, _tune: f64) -> Treatment {
+    Treatment::default()
+}
+
+/// Puts a compressor on an instrument if its level ranges widely enough to need one.
+#[cfg(feature = "plugins")]
+pub fn instrument(audio: &mut Audio, role: Role) -> Treatment {
+    let mut devices = Vec::new();
+    if let Some((least, squeeze)) = need(role) {
+        if range_db(audio) >= least {
+            devices.extend(real::compress(audio, &squeeze));
+        }
+    }
+    Treatment {
+        devices,
+        tone: Vec::new(),
+    }
+}
+
+/// Without the plugins, an instrument is left as it is.
+#[cfg(not(feature = "plugins"))]
+pub fn instrument(_audio: &mut Audio, _role: Role) -> Treatment {
+    Treatment::default()
+}
+
+#[cfg(feature = "plugins")]
+mod real {
+    use super::{Device, Reading, Recipe, Squeeze, Summary};
+    use crate::loudness::{self, Measure};
+    use crate::wav::Audio;
+    use epure::clean::{Cleaner, Settings as Cleaning};
+    use relief::compress::{Compressor, Settings as Compression, Style as Law};
+    use serde_json::{json, Map, Value};
+    use tessiture::analysis::{analyze_channels, Analysis};
+    use tessiture::persist::{self, SavedTake};
+    use tessiture::scale::{Scale, ScaleKind};
+    use tessiture::shift::{self, NoteEdit, Segment};
+
+    const BLOCK: usize = 1024;
+
+    /// A `.clap-preset` file: the word `clap`, the identifier of the plugin with its length
+    /// before it, then the state as the plugin saves it. The plugins are built on NIH-plug, which
+    /// saves the length of the state and then the state as JSON, compressed or not.
+    fn preset(id: &str, params: Map<String, Value>, fields: Map<String, Value>, compressed: bool) -> Vec<u8> {
+        let state = json!({ "version": env!("CARGO_PKG_VERSION"), "params": params, "fields": fields }).to_string();
+        let mut state = state.into_bytes();
+        if compressed {
+            // Writing to memory does not fail.
+            state = zstd::encode_all(state.as_slice(), zstd::DEFAULT_COMPRESSION_LEVEL).unwrap_or(state);
+        }
+        let mut file = b"clap".to_vec();
+        file.extend((id.len() as u32).to_be_bytes());
+        file.extend(id.as_bytes());
+        file.extend((state.len() as u64).to_le_bytes());
+        file.extend(state);
+        file
+    }
+
+    fn params(values: &[(&str, Value)]) -> Map<String, Value> {
+        values
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect()
+    }
+
+    fn float(value: f64) -> Value {
+        json!({ "f32": value as f32 })
+    }
+
+    fn switch(value: bool) -> Value {
+        json!({ "bool": value })
+    }
+
+    /// Runs the channels through a process that hands the sound back `latency` samples late, and
+    /// puts it back in step.
+    fn run(channels: &mut [Vec<f32>], latency: usize, mut process: impl FnMut(&mut [&mut [f32]])) {
+        let frames = channels.first().map_or(0, Vec::len);
+        for channel in channels.iter_mut() {
+            channel.resize(frames + latency, 0.0);
+        }
+        let mut from = 0;
+        while from < frames + latency {
+            let to = (from + BLOCK).min(frames + latency);
+            let mut block: Vec<&mut [f32]> = channels.iter_mut().map(|channel| &mut channel[from..to]).collect();
+            process(&mut block);
+            from = to;
+        }
+        for channel in channels.iter_mut() {
+            channel.drain(..latency);
+        }
+    }
+
+    /// The major scale (or its relative minor: the same notes) that holds the most of what is
+    /// sung, if it holds nearly all of it; otherwise every semitone.
+    fn key(analysis: &Analysis) -> Scale {
+        let mut sung = [0.0f64; 12];
+        for note in &analysis.notes {
+            sung[(note.pitch.round() as i32).rem_euclid(12) as usize] += (note.end - note.start) as f64;
+        }
+        let total: f64 = sung.iter().sum();
+        let held = |root: u8| {
+            let scale = Scale {
+                root,
+                kind: ScaleKind::Major,
+            };
+            (0..12)
+                .filter(|class| scale.contains(*class))
+                .map(|class| sung[class as usize])
+                .sum::<f64>()
+        };
+        let best = (0..12u8).max_by(|a, b| held(*a).total_cmp(&held(*b))).unwrap_or(0);
+        if total > 0.0 && held(best) >= 0.9 * total {
+            Scale {
+                root: best,
+                kind: ScaleKind::Major,
+            }
+        } else {
+            Scale::default()
+        }
+    }
+
+    /// A note nearer to its target than this is in tune: a tenth of a semitone.
+    const IN_TUNE: f32 = 0.1;
+
+    pub fn tune(audio: &mut Audio, strength: f64) -> Option<Device> {
+        let analysis = analyze_channels(audio.channels.clone(), audio.rate as f32, 0);
+        if analysis.notes.is_empty() {
+            return None;
+        }
+        let scale = key(&analysis);
+        let edits: Vec<NoteEdit> = analysis
+            .notes
+            .iter()
+            .map(|note| {
+                let away = scale.snap(note.pitch) - note.pitch;
+                if away.abs() < IN_TUNE {
+                    NoteEdit::NONE
+                } else {
+                    NoteEdit {
+                        shift: away * strength as f32,
+                        ..NoteEdit::NONE
+                    }
+                }
+            })
+            .collect();
+        let moved = edits.iter().filter(|edit| !edit.is_none()).count();
+        if moved > 0 {
+            let plan = shift::plan(&analysis, &edits);
+            let segments: Vec<Segment> = std::thread::scope(|scope| {
+                let threads = std::thread::available_parallelism().map_or(2, |count| count.get());
+                let share = plan.groups.len().div_ceil(threads).max(1);
+                let handles: Vec<_> = plan
+                    .groups
+                    .chunks(share)
+                    .map(|groups| {
+                        let (analysis, edits, map) = (&analysis, &edits, &plan.map);
+                        scope.spawn(move || {
+                            groups
+                                .iter()
+                                .map(|group| shift::render_group(analysis, group, edits, map))
+                                .collect::<Vec<Segment>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|handle| handle.join().unwrap_or_default())
+                    .collect()
+            });
+            let (wet, _) = shift::mix(&analysis, &segments.iter().collect::<Vec<_>>());
+            if wet.len() == audio.channels.len() {
+                audio.channels = wet;
+            }
+        }
+        // The take and its corrections, as Tessiture saves them: it opens on these notes.
+        let saved = SavedTake {
+            version: persist::VERSION,
+            sample_rate: analysis.sample_rate,
+            start_pos: 0,
+            pcm: String::new(),
+            channels: analysis.channels().into_iter().map(persist::encode).collect(),
+            notes: analysis.notes.iter().map(|note| (note.start, note.end)).collect(),
+            shifts: edits.iter().map(|edit| edit.shift).collect(),
+            drift: edits.iter().map(|edit| edit.drift).collect(),
+            vibrato: edits.iter().map(|edit| edit.vibrato).collect(),
+            time: edits.iter().map(|edit| edit.time).collect(),
+            timbre: edits.iter().map(|edit| edit.timbre).collect(),
+            breath: edits.iter().map(|edit| edit.breath).collect(),
+            hop: analysis.hop,
+            pitch: persist::encode_bits(&analysis.pitch),
+            rms: persist::encode_bits(&analysis.rms),
+            gate: analysis.gate,
+            note_pitches: analysis.notes.iter().map(|note| note.pitch).collect(),
+            note_levels: analysis.notes.iter().map(|note| note.level).collect(),
+        };
+        let mut fields = Map::new();
+        fields.insert("take".into(), Value::String(serde_json::to_string(&saved).ok()?));
+        fields.insert("scale".into(), Value::String(serde_json::to_string(&scale).ok()?));
+        Some(Device {
+            id: "org.r3dlight.tessiture",
+            name: "Tessiture",
+            preset: preset("org.r3dlight.tessiture", Map::new(), fields, true),
+            summary: Summary::Tuned {
+                root: (!scale.is_chromatic()).then_some(scale.root),
+                notes: analysis.notes.len(),
+                moved,
+                strength,
+            },
+        })
+    }
+
+    pub fn clean(audio: &mut Audio, recipe: &Recipe) -> Option<Device> {
+        let settings = Cleaning {
+            low_cut_hz: 0.0,
+            noise_db: recipe.noise_db,
+            breath_db: recipe.breath_db,
+            sibilance_db: recipe.sibilance_db,
+            pop_db: recipe.pop_db,
+            click: recipe.click,
+            gap_db: 0.0,
+            delta: false,
+            bypass: false,
+            centre: true,
+        };
+        if settings.noise_db + settings.breath_db + settings.sibilance_db + settings.pop_db == 0.0 {
+            return None;
+        }
+        let mut cleaner = Cleaner::new(audio.rate as f64, audio.channels.len());
+        let latency = cleaner.latency();
+        run(&mut audio.channels, latency, |block| {
+            cleaner.process(&settings, block, |_| {})
+        });
+        let amount = |name: &str, value: f64| {
+            [
+                (format!("{name}_on"), switch(value > 0.0)),
+                (name.to_string(), float(value)),
+            ]
+        };
+        let mut values: Map<String, Value> = [
+            amount("noise", settings.noise_db),
+            amount("breath", settings.breath_db),
+            amount("sibilance", settings.sibilance_db),
+            amount("pop", settings.pop_db),
+            amount("click", settings.click),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        values.extend(params(&[
+            ("lowcut_on", switch(false)),
+            ("gap_on", switch(false)),
+            ("delta", switch(false)),
+            ("bypass", switch(false)),
+            ("centre", switch(true)),
+        ]));
+        Some(Device {
+            id: "org.r3dlight.epure",
+            name: "Epure",
+            preset: preset("org.r3dlight.epure", values, Map::new(), false),
+            summary: Summary::Cleaned {
+                noise_db: settings.noise_db,
+                breath_db: settings.breath_db,
+                sibilance_db: settings.sibilance_db,
+            },
+        })
+    }
+
+    /// The loudest minute of a sound, in stretches of ten seconds: enough to set a threshold on.
+    fn excerpt(channels: &[Vec<f32>], rate: u32) -> Vec<Vec<f32>> {
+        let stretch = 10 * rate as usize;
+        let frames = channels.first().map_or(0, Vec::len);
+        if frames <= 6 * stretch {
+            return channels.to_vec();
+        }
+        let energy = |n: usize| -> f64 {
+            channels
+                .iter()
+                .flat_map(|channel| &channel[n * stretch..(n + 1) * stretch])
+                .map(|x| (*x as f64) * (*x as f64))
+                .sum()
+        };
+        let mut loudest: Vec<usize> = (0..frames / stretch).collect();
+        loudest.sort_by(|a, b| energy(*b).total_cmp(&energy(*a)));
+        loudest.truncate(6);
+        loudest.sort_unstable();
+        channels
+            .iter()
+            .map(|channel| {
+                loudest
+                    .iter()
+                    .flat_map(|n| channel[n * stretch..(n + 1) * stretch].iter().copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Compresses in place and returns the gain taken off on average, in decibels, each instant
+    /// counting for the power it carries: what the loud moments lose, which is what is heard.
+    fn compressed(channels: &mut [Vec<f32>], rate: u32, settings: &Compression) -> f64 {
+        let mut compressor = Compressor::new(rate as f64);
+        let latency = compressor.latency(settings);
+        let (mut taken, mut playing) = (0.0f64, 0.0f64);
+        run(channels, latency, |block| {
+            compressor.process(settings, block, |frame| {
+                let power = (frame.heard as f64) * (frame.heard as f64);
+                taken -= power * frame.reduction_db.min(0.0) as f64;
+                playing += power;
+            })
+        });
+        taken / playing.max(1e-12)
+    }
+
+    fn loudness_of(channels: &[Vec<f32>], rate: u32) -> Option<f64> {
+        loudness::integrated(
+            &loudness::weighted_power(channels, rate, Measure::TRACK),
+            Measure::TRACK,
+        )
+    }
+
+    pub fn compress(audio: &mut Audio, squeeze: &Squeeze) -> Option<Device> {
+        if squeeze.reduction_db <= 0.0 {
+            return None;
+        }
+        let mut settings = Compression {
+            style: match squeeze.reading {
+                Reading::Clean => Law::Clean,
+                Reading::Velvet => Law::Velvet,
+                Reading::Vintage => Law::Vintage,
+            },
+            ratio: squeeze.ratio,
+            knee_db: squeeze.knee_db,
+            attack_ms: squeeze.attack_ms,
+            release_ms: squeeze.release_ms,
+            lift_db: squeeze.lift_db,
+            // The lows of a voice or of a bass do not get to pull the gain down by themselves.
+            sidechain_hz: 100.0,
+            ..Compression::default()
+        };
+        // The lower the threshold, the more is taken off: the threshold that takes off what is
+        // asked is found by halving, on the loudest minute.
+        let sample = excerpt(&audio.channels, audio.rate);
+        let (mut low, mut high) = (-60.0, 0.0);
+        for _ in 0..8 {
+            settings.threshold_db = (low + high) / 2.0;
+            if compressed(&mut sample.clone(), audio.rate, &settings) > squeeze.reduction_db {
+                low = settings.threshold_db;
+            } else {
+                high = settings.threshold_db;
+            }
+        }
+        settings.threshold_db = (low + high).round() / 2.0;
+        // What the compressor takes off the loudness is given back, to the half decibel, so that
+        // switching it off compares like with like.
+        let before = loudness_of(&audio.channels, audio.rate)?;
+        let mut after = audio.channels.clone();
+        let reduction_db = compressed(&mut after, audio.rate, &settings);
+        let makeup = ((before - loudness_of(&after, audio.rate)?) * 2.0).round() / 2.0;
+        settings.makeup_db = makeup.clamp(0.0, 12.0);
+        let gain = 10f32.powf(settings.makeup_db as f32 / 20.0);
+        for (channel, after) in audio.channels.iter_mut().zip(after) {
+            *channel = after.into_iter().map(|x| x * gain).collect();
+        }
+        let values = params(&[
+            ("style", json!({ "i32": settings.style as i32 })),
+            ("threshold", float(settings.threshold_db)),
+            ("ratio", float(settings.ratio)),
+            ("knee", float(settings.knee_db)),
+            ("attack", float(settings.attack_ms)),
+            ("release", float(settings.release_ms)),
+            ("sync", json!({ "i32": 0 })),
+            ("hold", float(settings.hold_ms)),
+            ("range", float(settings.range_db)),
+            ("lookahead", float(settings.lookahead_ms)),
+            ("sidechain", float(settings.sidechain_hz)),
+            ("lift", float(settings.lift_db)),
+            ("makeup", float(settings.makeup_db)),
+            ("mix", float(settings.mix)),
+            ("delta", switch(false)),
+            ("bypass", switch(false)),
+        ]);
+        Some(Device {
+            id: "org.r3dlight.relief",
+            name: "Relief",
+            preset: preset("org.r3dlight.relief", values, Map::new(), false),
+            summary: Summary::Compressed {
+                reading: squeeze.reading,
+                threshold_db: settings.threshold_db,
+                ratio: settings.ratio,
+                reduction_db,
+                makeup_db: settings.makeup_db,
+            },
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::chain::{Recipe, Style};
+        use std::f64::consts::TAU;
+
+        const RATE: u32 = 48_000;
+
+        /// The state inside a preset file, and the identifier before it.
+        fn opened(file: &[u8], compressed: bool) -> (String, Value) {
+            assert_eq!(&file[..4], b"clap");
+            let id_length = u32::from_be_bytes(file[4..8].try_into().unwrap()) as usize;
+            let id = String::from_utf8(file[8..8 + id_length].to_vec()).unwrap();
+            let rest = &file[8 + id_length..];
+            let length = u64::from_le_bytes(rest[..8].try_into().unwrap()) as usize;
+            assert_eq!(rest.len(), 8 + length, "the state fills the rest of the file");
+            let state = if compressed {
+                zstd::decode_all(&rest[8..]).unwrap()
+            } else {
+                rest[8..].to_vec()
+            };
+            (id, serde_json::from_slice(&state).unwrap())
+        }
+
+        /// Notes that swell and die, of uneven loudness, with some hiss.
+        fn phrases(seconds: f64) -> Audio {
+            let mut seed = 3u32;
+            let channel = (0..(seconds * RATE as f64) as usize)
+                .map(|n| {
+                    let time = n as f64 / RATE as f64;
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let hiss = ((seed >> 8) as f64 / (1u32 << 23) as f64 - 1.0) * 0.002;
+                    let note = (time / 0.5) as usize;
+                    let level = [0.5, 0.12, 0.3, 0.06][note % 4];
+                    let within = time % 0.5;
+                    let shape = (within / 0.02).min(1.0) * (-within / 0.25).exp();
+                    (level * shape * (TAU * 196.0 * time).sin() + hiss) as f32
+                })
+                .collect();
+            Audio {
+                channels: vec![channel],
+                rate: RATE,
+            }
+        }
+
+        #[test]
+        fn the_compressor_takes_off_what_is_asked_and_gives_the_loudness_back() {
+            let mut audio = phrases(12.0);
+            let before = loudness_of(&audio.channels, RATE).unwrap();
+            let squeeze = Recipe::of(Style::Modern).squeeze;
+            let device = compress(&mut audio, &squeeze).unwrap();
+            let Summary::Compressed {
+                threshold_db,
+                reduction_db,
+                makeup_db,
+                ..
+            } = device.summary
+            else {
+                panic!("a compressor")
+            };
+            assert!((reduction_db - squeeze.reduction_db).abs() < 0.75, "{reduction_db}");
+            assert_eq!((threshold_db * 2.0).fract(), 0.0);
+            assert_eq!((makeup_db * 2.0).fract(), 0.0);
+            assert!(makeup_db > 0.0);
+            let after = loudness_of(&audio.channels, RATE).unwrap();
+            assert!((after - before).abs() <= 0.3, "{before} then {after}");
+            // The state says what was done, under the names Relief gives its controls.
+            let (id, state) = opened(&device.preset, false);
+            assert_eq!(id, "org.r3dlight.relief");
+            assert_eq!(state["params"]["threshold"]["f32"].as_f64().unwrap(), threshold_db);
+            assert_eq!(state["params"]["ratio"]["f32"].as_f64().unwrap(), squeeze.ratio);
+            assert_eq!(state["params"]["style"]["i32"], 0);
+            assert_eq!(state["params"]["makeup"]["f32"].as_f64().unwrap(), makeup_db);
+        }
+
+        #[test]
+        fn the_cleaner_takes_the_hiss_down_between_the_notes_and_stays_in_step() {
+            let mut audio = phrases(8.0);
+            let dry = audio.channels[0].clone();
+            let device = clean(&mut audio, &Recipe::of(Style::Modern)).unwrap();
+            assert_eq!(audio.channels[0].len(), dry.len());
+            // In step: a loud note comes out where it went in, sample for sample or nearly.
+            let note = 2_000..12_000;
+            let energy = |channel: &[f32]| channel.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+            let apart: Vec<f32> = note.clone().map(|n| audio.channels[0][n] - dry[n]).collect();
+            assert!(
+                energy(&apart) < 0.05 * energy(&dry[note]),
+                "{} of {}",
+                energy(&apart),
+                energy(&dry[2_000..12_000])
+            );
+            // And the hiss between two notes is lower than it was.
+            let between = 90_000..95_000;
+            assert!(energy(&audio.channels[0][between.clone()]) < 0.5 * energy(&dry[between]));
+            let (id, state) = opened(&device.preset, false);
+            assert_eq!(id, "org.r3dlight.epure");
+            assert_eq!(state["params"]["noise_on"]["bool"], true);
+            assert_eq!(state["params"]["noise"]["f32"], 12.0);
+            assert_eq!(state["params"]["sibilance"]["f32"], 8.0);
+        }
+
+        #[test]
+        fn a_voice_out_of_tune_is_brought_to_its_scale_and_the_take_is_handed_to_tessiture() {
+            // A scale of C major sung 40 cents flat.
+            let melody: Vec<(f32, f32, f32)> = [60.0, 62.0, 64.0, 65.0, 67.0, 69.0, 71.0, 72.0]
+                .iter()
+                .map(|note| (note - 0.4, 0.4, 0.5))
+                .collect();
+            let sung = tessiture::analysis::synth_melody(RATE as f32, &melody, 0.0);
+            let mut audio = Audio {
+                channels: vec![sung.clone()],
+                rate: RATE,
+            };
+            let device = tune(&mut audio, 1.0).unwrap();
+            let Summary::Tuned { root, notes, moved, .. } = device.summary else {
+                panic!("a tuner")
+            };
+            assert_eq!(root, Some(0), "C major");
+            assert!(notes >= 8 && moved >= 8, "{notes} notes, {moved} moved");
+            assert_eq!(audio.channels[0].len(), sung.len());
+            let heard = analyze_channels(audio.channels.clone(), RATE as f32, 0);
+            for note in &heard.notes {
+                assert!((note.pitch - note.pitch.round()).abs() < 0.12, "{}", note.pitch);
+            }
+            // The state holds the take as it was sung and a correction for each note.
+            let (id, state) = opened(&device.preset, true);
+            assert_eq!(id, "org.r3dlight.tessiture");
+            let saved: SavedTake = serde_json::from_str(state["fields"]["take"].as_str().unwrap()).unwrap();
+            assert_eq!(saved.audio().unwrap()[0], sung);
+            assert_eq!(saved.shifts.len(), saved.notes.len());
+            assert!(
+                saved.reading(sung.len()).is_some(),
+                "Tessiture takes the notes as they are written"
+            );
+            assert!(
+                saved.shifts.iter().all(|shift| (shift - 0.4).abs() < 0.15),
+                "{:?}",
+                saved.shifts
+            );
+        }
+    }
+}

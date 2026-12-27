@@ -104,6 +104,8 @@ struct App {
     sources: Vec<Source>,
     options: Options,
     bpm: f64,
+    /// The tempo the mix shown was worked out at.
+    mixed_bpm: f64,
     linked: bool,
     /// Where to write, if the listener chose another place than beside the stems.
     folder: Option<PathBuf>,
@@ -127,8 +129,9 @@ impl App {
         let mut app = Self {
             lang,
             sources: Vec::new(),
-            options: Options::default(),
+            options: Options::assisted(),
             bpm: 120.0,
+            mixed_bpm: 120.0,
             linked: false,
             folder: None,
             mix: None,
@@ -199,6 +202,7 @@ impl App {
         match demo::write(&folder, 48.0) {
             Ok(()) => {
                 self.sources.clear();
+                self.bpm = demo::BPM;
                 self.add(ctx, &[folder]);
             }
             Err(error) => self.error = Some(format!("{} : {error}", folder.display())),
@@ -220,7 +224,12 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context) {
         let (sender, receiver) = channel();
-        let (sources, options, ctx) = (self.sources.clone(), self.options, ctx.clone());
+        self.mixed_bpm = self.bpm;
+        let options = Options {
+            bpm: self.bpm,
+            ..self.options
+        };
+        let (sources, ctx) = (self.sources.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _ = sender.send(mix::mix(&sources, &options));
             ctx.request_repaint();
@@ -648,7 +657,7 @@ impl App {
             column(self.t("Rôle", "Role"), ROLE_WIDTH);
             column("Fader", columns.fader);
             column(self.t("Panoramique", "Pan"), PAN_WIDTH);
-            column(self.t("Filtres", "Filters"), columns.filters);
+            column(self.t("Plugins et filtres", "Plugins and filters"), columns.filters);
             column(self.t("Suivi du fader", "Fader moves"), columns.ride);
         });
     }
@@ -772,8 +781,11 @@ impl App {
                                 ui.set_min_size(vec2(columns.filters, ROW_HEIGHT));
                                 ui.set_max_width(columns.filters);
                                 ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-                                if track.bands.is_empty() {
+                                if track.bands.is_empty() && track.devices.is_empty() {
                                     ui.label(dim("–"));
+                                }
+                                for device in &track.devices {
+                                    chip(ui, device.name, GOOD, false).on_hover_text(report::device(lang, device));
                                 }
                                 for band in &track.bands {
                                     match *band {
@@ -785,6 +797,26 @@ impl App {
                                                 ),
                                             )
                                         }
+                                        Band::Shelf {
+                                            frequency,
+                                            gain_db,
+                                            high,
+                                        } => chip(
+                                            ui,
+                                            &format!(
+                                                "{} dB {} {}",
+                                                lang.signed(gain_db),
+                                                if high { ">" } else { "<" },
+                                                report::hertz(frequency)
+                                            ),
+                                            ACCENT,
+                                            false,
+                                        )
+                                        .on_hover_text(if high {
+                                            lang.pick("Plateau dans l'aigu", "High shelf")
+                                        } else {
+                                            lang.pick("Plateau dans le grave", "Low shelf")
+                                        }),
                                         Band::Bell { frequency, gain_db, q } => chip(
                                             ui,
                                             &format!("{} dB · {}", lang.signed(gain_db), report::hertz(frequency)),
@@ -918,6 +950,99 @@ impl App {
                 let response = ui.add(slider);
                 changed |= response.drag_stopped() || (response.changed() && !response.dragged());
             });
+        });
+        // What is done to the tracks before the faders: the voices and the plugins.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(14.0, 6.0);
+            ui.spacing_mut().slider_width = 84.0;
+            let share = |ui: &mut Ui, value: &mut f64, most: f64, least: f64, text: &str, hint: &str| -> bool {
+                let mut moved = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(dim(text).size(13.0)).on_hover_text(hint);
+                    let slider = egui::Slider::new(value, least..=most)
+                        .step_by(0.05)
+                        .custom_formatter(|value, _| format!("{:.0} %", value * 100.0))
+                        .custom_parser(|text| text.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|n| n / 100.0));
+                    let response = ui.add(slider);
+                    moved = response.drag_stopped() || (response.changed() && !response.dragged());
+                });
+                moved
+            };
+            changed |= share(
+                ui,
+                &mut self.options.ride_depth,
+                2.0,
+                0.5,
+                lang.pick("Ampleur du suivi", "Depth of the moves"),
+                lang.pick(
+                    "Jusqu'où les faders suivent le niveau des prises au fil du morceau. À 100 % : ±3 dB sur la voix, ±1,5 dB sur les autres pistes.",
+                    "How far the faders follow the level of the takes along the song. At 100 %: ±3 dB on the vocal, ±1.5 dB on the other tracks.",
+                ),
+            );
+            changed |= share(
+                ui,
+                &mut self.options.align,
+                1.0,
+                0.0,
+                lang.pick("Calage des voix", "Vocal timing"),
+                lang.pick(
+                    "Les voix sont coupées aux silences et chaque morceau glisse vers la ligne la plus proche de la grille, de cette part du chemin. La grille est lue sur les autres pistes au tempo donné en bas ; si elles ne s'y tiennent pas, rien n'est déplacé.",
+                    "The vocals are cut at the silences and each piece slides towards the nearest line of the grid, this share of the way. The grid is read from the other tracks at the tempo given below; if they do not sit on it, nothing is moved.",
+                ),
+            );
+            if let Some(per_beat) = segmented(ui, self.options.per_beat, &[(2, "1/8"), (4, "1/16")]) {
+                self.options.per_beat = per_beat;
+                changed = true;
+            }
+            let plugins = ui
+                .add_enabled(regie::chain::AVAILABLE, egui::Checkbox::new(&mut self.options.plugins, "Plugins"))
+                .on_hover_text(lang.pick(
+                    "Tessiture, Épure et Relief sur les voix, Relief sur les instruments dont le niveau varie beaucoup. Le son passe vraiment par eux ici, et ils sont posés, réglés, sur les pistes du projet.",
+                    "Tessiture, Épure and Relief on the vocals, Relief on the instruments whose level ranges widely. The sound really goes through them here, and they are put, set, on the tracks of the project.",
+                ));
+            changed |= plugins.changed();
+            if self.options.plugins {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(dim(lang.pick("Voix", "Vocals")).size(13.0)).on_hover_text(lang.pick(
+                        "Naturel : nettoyée et tenue légèrement. Moderne : proche, brillante, stable. Vintage : ronde, compression qui respire. Intime : très proche, respirations gardées. Parlé, rap : ferme, chaque mot au même niveau.",
+                        "Natural: cleaned and held lightly. Modern: close, bright, steady. Vintage: round, a compressor that breathes. Intimate: very close, breaths kept. Spoken, rap: firm, every word at the same level.",
+                    ));
+                    let mut chosen = self.options.voice;
+                    egui::ComboBox::from_id_salt("voice").selected_text(report::style(lang, chosen)).width(96.0).show_ui(ui, |ui| {
+                        for style in regie::chain::Style::ALL {
+                            ui.selectable_value(&mut chosen, style, report::style(lang, style));
+                        }
+                    });
+                    if chosen != self.options.voice {
+                        self.options.voice = chosen;
+                        changed = true;
+                    }
+                });
+                changed |= share(
+                    ui,
+                    &mut self.options.amount,
+                    regie::chain::MOST,
+                    0.0,
+                    lang.pick("Dose", "Amount"),
+                    lang.pick(
+                        "Combien du style : nettoyage, compression et couleur.",
+                        "How much of the style: cleaning, compression and colour.",
+                    ),
+                );
+                changed |= share(
+                    ui,
+                    &mut self.options.tune,
+                    1.0,
+                    0.0,
+                    lang.pick("Justesse", "Tuning"),
+                    lang.pick(
+                        "Part du chemin que chaque note fait vers la note de sa gamme, dans Tessiture. 0 : Tessiture n'est pas posé.",
+                        "Share of the way each note goes to the note of its scale, in Tessiture. 0: Tessiture is not put on.",
+                    ),
+                );
+            }
         });
         if changed {
             self.changed(ui.ctx());
@@ -1128,10 +1253,13 @@ impl App {
                     });
                     self.picking_folder = Some(receiver);
                 }
-                ui.add(egui::DragValue::new(&mut self.bpm).range(20.0..=666.0).speed(0.25).max_decimals(2).suffix(" BPM")).on_hover_text(self.t(
-                    "Tempo du projet. Le son n'est pas étiré ; le tempo place l'automation, donc ne le changez pas ensuite dans l'hôte.",
-                    "Tempo of the project. The sound is not stretched; the tempo places the automation, so do not change it in the host afterwards.",
+                let tempo = ui.add(egui::DragValue::new(&mut self.bpm).range(20.0..=666.0).speed(0.25).max_decimals(2).suffix(" BPM")).on_hover_text(self.t(
+                    "Tempo du morceau. Le son n'est pas étiré ; le tempo place l'automation et donne la grille du calage des voix, donc ne le changez pas ensuite dans l'hôte.",
+                    "Tempo of the song. The sound is not stretched; the tempo places the automation and gives the grid the vocals are put on, so do not change it in the host afterwards.",
                 ));
+                if (tempo.drag_stopped() || tempo.lost_focus()) && self.options.align > 0.0 && self.bpm != self.mixed_bpm {
+                    self.changed(ui.ctx());
+                }
                 let label = self.t("Sans copier le son", "Without copying the sound");
                 ui.checkbox(&mut self.linked, label).on_hover_text(self.lang.pick(
                     "Le projet pointe vers vos fichiers au lieu d'en contenir une copie.",

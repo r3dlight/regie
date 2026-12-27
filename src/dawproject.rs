@@ -18,8 +18,20 @@ use std::path::{Path, PathBuf};
 /// A band of the equaliser of a track.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Band {
-    HighPass { frequency: f64 },
-    Bell { frequency: f64, q: f64, gain_db: f64 },
+    HighPass {
+        frequency: f64,
+    },
+    Bell {
+        frequency: f64,
+        q: f64,
+        gain_db: f64,
+    },
+    /// A shelf above `frequency` (`high`) or below it.
+    Shelf {
+        frequency: f64,
+        gain_db: f64,
+        high: bool,
+    },
 }
 
 /// Q of the high-pass filters: no bump at the corner.
@@ -42,6 +54,51 @@ pub struct Track {
     pub bands: Vec<Band>,
     /// Moves of the fader around `volume_db`: seconds and decibels, joined by straight lines.
     pub ride: Vec<(f64, f64)>,
+    /// The pieces the file is played in, if it was cut; none for the whole file, played from the
+    /// start.
+    pub pieces: Vec<Piece>,
+    /// The plugins of the track, before its equaliser, in the order the sound goes through them.
+    pub plugins: Vec<Plugin>,
+}
+
+/// A stretch of the file of a track, placed on the timeline. All in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    /// Where it plays.
+    pub at: f64,
+    /// Where it starts in the file.
+    pub from: f64,
+    pub length: f64,
+    pub fade_in: f64,
+    pub fade_out: f64,
+}
+
+/// A CLAP plugin and its state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plugin {
+    /// Its identifier, as the plugin gives it to the host.
+    pub id: String,
+    pub name: String,
+    /// Its state, as a `.clap-preset` file.
+    pub preset: Vec<u8>,
+}
+
+/// Where the states of the plugins go in the archive, track by track.
+pub fn preset_names(tracks: &[Track]) -> Vec<Vec<String>> {
+    let mut number = 0;
+    tracks
+        .iter()
+        .map(|track| {
+            track
+                .plugins
+                .iter()
+                .map(|plugin| {
+                    number += 1;
+                    format!("plugins/{number:02}-{}.clap-preset", plugin.name.to_lowercase())
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// The fader of the format goes from silence to twice the level (+6 dB).
@@ -116,6 +173,7 @@ impl Ids {
 pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
     let mut ids = Ids(0);
     let names = archive_names(tracks);
+    let presets = preset_names(tracks);
     let beats = |seconds: f64| seconds * bpm / 60.0;
     let mut x = String::new();
     // Writing to a string cannot fail.
@@ -144,7 +202,7 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
     let master_channel = ids.next();
     let mut volumes = Vec::new();
     let mut track_ids = Vec::new();
-    for track in tracks {
+    for (track, presets) in tracks.iter().zip(&presets) {
         let track_id = ids.next();
         let _ = writeln!(
             x,
@@ -157,8 +215,26 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
             r#"      <Channel audioChannels="2" destination="{master_channel}" role="regular" solo="false" id="{}">"#,
             ids.next()
         );
-        if !track.bands.is_empty() {
+        if !track.bands.is_empty() || !track.plugins.is_empty() {
             let _ = writeln!(x, "        <Devices>");
+        }
+        for (plugin, preset) in track.plugins.iter().zip(presets) {
+            let _ = writeln!(
+                x,
+                r#"          <ClapPlugin deviceID="{}" deviceName="{name}" deviceRole="audioFX" loaded="true" id="{}" name="{name}">"#,
+                escape(&plugin.id),
+                ids.next(),
+                name = escape(&plugin.name)
+            );
+            let _ = writeln!(
+                x,
+                r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
+                ids.next()
+            );
+            let _ = writeln!(x, r#"            <State path="{}"/>"#, escape(preset));
+            let _ = writeln!(x, "          </ClapPlugin>");
+        }
+        if !track.bands.is_empty() {
             let _ = writeln!(
                 x,
                 r#"          <Equalizer deviceName="EQ" deviceRole="audioFX" loaded="true" id="{}" name="EQ">"#,
@@ -173,6 +249,16 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
                 let (kind, frequency, q, gain) = match *band {
                     Band::HighPass { frequency } => ("highPass", frequency, HIGH_PASS_Q, None),
                     Band::Bell { frequency, q, gain_db } => ("bell", frequency, q, Some(gain_db)),
+                    Band::Shelf {
+                        frequency,
+                        gain_db,
+                        high,
+                    } => (
+                        if high { "highShelf" } else { "lowShelf" },
+                        frequency,
+                        HIGH_PASS_Q,
+                        Some(gain_db),
+                    ),
                 };
                 let order = if gain.is_none() { r#" order="2""# } else { "" };
                 let _ = writeln!(x, r#"            <Band type="{kind}"{order}>"#);
@@ -201,6 +287,8 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
                 let _ = writeln!(x, "            </Band>");
             }
             let _ = writeln!(x, "          </Equalizer>");
+        }
+        if !track.bands.is_empty() || !track.plugins.is_empty() {
             let _ = writeln!(x, "        </Devices>");
         }
         let _ = writeln!(x, r#"        <Mute value="false" id="{}" name="Mute"/>"#, ids.next());
@@ -258,31 +346,50 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
             escape(&track.name)
         );
         let _ = writeln!(x, r#"            <Clips id="{}">"#, ids.next());
-        let _ = writeln!(
-            x,
-            r#"              <Clip time="0.0" duration="{:.9}" contentTimeUnit="beats" playStart="0.0">"#,
-            beats(track.seconds)
-        );
-        // "raw": played as it is, neither stretched nor tuned to the tempo.
-        let _ = writeln!(
-            x,
-            r#"                <Audio algorithm="raw" channels="{}" duration="{:.9}" sampleRate="{}" id="{}">"#,
-            track.channels,
-            track.seconds,
-            track.rate,
-            ids.next()
-        );
-        let _ = if linked {
-            writeln!(
-                x,
-                r#"                  <File path="{}" external="true"/>"#,
-                escape(&track.source.to_string_lossy())
-            )
+        let whole = [Piece {
+            at: 0.0,
+            from: 0.0,
+            length: track.seconds,
+            fade_in: 0.0,
+            fade_out: 0.0,
+        }];
+        // Each piece is an event of sound in the clip: where it plays, where it starts in the
+        // file, and its fades, all in beats as the clip counts.
+        for piece in if track.pieces.is_empty() {
+            &whole[..]
         } else {
-            writeln!(x, r#"                  <File path="{}"/>"#, escape(&names[index]))
-        };
-        let _ = writeln!(x, "                </Audio>");
-        let _ = writeln!(x, "              </Clip>");
+            &track.pieces[..]
+        } {
+            let _ = writeln!(
+                x,
+                r#"              <Clip time="{:.9}" duration="{:.9}" contentTimeUnit="beats" playStart="{:.9}" fadeTimeUnit="beats" fadeInTime="{:.9}" fadeOutTime="{:.9}">"#,
+                beats(piece.at),
+                beats(piece.length),
+                beats(piece.from),
+                beats(piece.fade_in),
+                beats(piece.fade_out)
+            );
+            // "raw": played as it is, neither stretched nor tuned to the tempo.
+            let _ = writeln!(
+                x,
+                r#"                <Audio algorithm="raw" channels="{}" duration="{:.9}" sampleRate="{}" id="{}">"#,
+                track.channels,
+                track.seconds,
+                track.rate,
+                ids.next()
+            );
+            let _ = if linked {
+                writeln!(
+                    x,
+                    r#"                  <File path="{}" external="true"/>"#,
+                    escape(&track.source.to_string_lossy())
+                )
+            } else {
+                writeln!(x, r#"                  <File path="{}"/>"#, escape(&names[index]))
+            };
+            let _ = writeln!(x, "                </Audio>");
+            let _ = writeln!(x, "              </Clip>");
+        }
         let _ = writeln!(x, "            </Clips>");
         let _ = writeln!(x, "          </Clip>");
         let _ = writeln!(x, "        </Clips>");
@@ -333,6 +440,11 @@ pub fn write(path: &Path, tracks: &[Track], bpm: f64, linked: bool, title: &str,
             zip.add(&name, File::open(&track.source)?)?;
         }
     }
+    for (track, names) in tracks.iter().zip(preset_names(tracks)) {
+        for (plugin, name) in track.plugins.iter().zip(names) {
+            zip.add(&name, plugin.preset.as_slice())?;
+        }
+    }
     zip.finish().map(|_| ())
 }
 
@@ -359,6 +471,8 @@ mod tests {
                 },
             ],
             ride: vec![(0.0, 0.0), (10.0, 1.5), (20.0, -1.0)],
+            pieces: Vec::new(),
+            plugins: Vec::new(),
         }
     }
 
@@ -392,7 +506,10 @@ mod tests {
         // The clip lasts 45 beats, and plays 30 seconds of sound.
         assert_eq!(
             xml.matches(r#"<Clip time="0.0" duration="45.000000000" contentTimeUnit="beats" playStart="0.0""#)
-                .count(),
+                .count()
+                + xml
+                    .matches(r#"<Clip time="0.000000000" duration="45.000000000" contentTimeUnit="beats" playStart="0.000000000""#)
+                    .count(),
             4
         );
         assert!(xml.contains(r#"<Audio algorithm="raw" channels="1" duration="30.000000000" sampleRate="48000""#));
@@ -427,5 +544,45 @@ mod tests {
             archive_names(&[odd, twin]),
             ["audio/R_B _1_.wav", "audio/r_b _1_ (2).wav"]
         );
+    }
+
+    #[test]
+    fn a_cut_track_is_written_piece_by_piece_and_its_plugins_before_its_equaliser() {
+        let mut cut = track("Voix");
+        cut.pieces = vec![
+            Piece {
+                at: 0.0,
+                from: 0.0,
+                length: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.005,
+            },
+            Piece {
+                at: 1.03,
+                from: 1.0,
+                length: 29.0,
+                fade_in: 0.005,
+                fade_out: 0.0,
+            },
+        ];
+        cut.plugins = vec![Plugin {
+            id: "org.example.squeeze".to_string(),
+            name: "Squeeze".to_string(),
+            preset: b"clap".to_vec(),
+        }];
+        let xml = project_xml(&[track("Basse"), cut], 120.0, false);
+        // At 120, a second is two beats: the second piece plays 60 ms late, from where it was cut.
+        assert!(xml.contains(r#"<Clip time="2.060000000" duration="58.000000000" contentTimeUnit="beats" playStart="2.000000000" fadeTimeUnit="beats" fadeInTime="0.010000000" fadeOutTime="0.000000000">"#), "{xml}");
+        assert_eq!(
+            xml.matches("<Audio ").count(),
+            3,
+            "one event for the bass, two for the voice"
+        );
+        let (plugin, equaliser) = (xml.find("<ClapPlugin ").unwrap(), xml.rfind("<Equalizer ").unwrap());
+        assert!(plugin < equaliser && xml[..plugin].matches("<Equalizer ").count() == 1);
+        assert!(xml.contains(
+            r#"<ClapPlugin deviceID="org.example.squeeze" deviceName="Squeeze" deviceRole="audioFX" loaded="true""#
+        ));
+        assert!(xml.contains(r#"<State path="plugins/01-squeeze.clap-preset"/>"#));
     }
 }

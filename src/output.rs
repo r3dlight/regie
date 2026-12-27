@@ -52,6 +52,34 @@ pub fn write(
             pan: track.pan,
             bands: track.bands.clone(),
             ride: track.ride.clone(),
+            pieces: track
+                .aligned
+                .iter()
+                .filter(|aligned| aligned.moved())
+                .flat_map(|aligned| {
+                    let seconds = |samples: f64| samples / track.rate as f64;
+                    let (first, last) = (0, aligned.pieces.len() - 1);
+                    aligned.pieces.iter().enumerate().map(move |(index, piece)| {
+                        let fade = seconds(aligned.fade.min((piece.to - piece.from) / 4) as f64);
+                        dawproject::Piece {
+                            at: seconds((piece.from as i64 + piece.shift) as f64),
+                            from: seconds(piece.from as f64),
+                            length: seconds((piece.to - piece.from) as f64),
+                            fade_in: if index == first { 0.0 } else { fade },
+                            fade_out: if index == last { 0.0 } else { fade },
+                        }
+                    })
+                })
+                .collect(),
+            plugins: track
+                .devices
+                .iter()
+                .map(|device| dawproject::Plugin {
+                    id: device.id.to_string(),
+                    name: device.name.to_string(),
+                    preset: device.preset.clone(),
+                })
+                .collect(),
         })
         .collect();
     let project = folder.join(format!("{title}.dawproject"));

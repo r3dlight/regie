@@ -11,6 +11,8 @@ use std::path::Path;
 
 pub const RATE: u32 = 48_000;
 const BEAT: f64 = 0.6;
+/// The tempo of the song.
+pub const BPM: f64 = 60.0 / BEAT;
 
 struct Noise(u32);
 

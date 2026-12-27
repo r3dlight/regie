@@ -39,6 +39,29 @@ impl Coeffs {
         }
     }
 
+    /// Shelf of `gain_db` above `frequency` (`high`) or below it, with the gentlest slope that has
+    /// no bump.
+    pub fn shelf(rate: f64, frequency: f64, gain_db: f64, high: bool) -> Self {
+        let (cosine, alpha) = angle(rate, frequency, std::f64::consts::FRAC_1_SQRT_2);
+        let amount = 10f64.powf(gain_db / 40.0);
+        let root = 2.0 * amount.sqrt() * alpha;
+        // The two shelves are mirror images: the sign of the cosine terms turns one into the other.
+        let side = if high { -1.0 } else { 1.0 };
+        let (more, less) = (amount + 1.0, amount - 1.0);
+        let a0 = more + side * less * cosine + root;
+        Self {
+            b: [
+                amount * (more - side * less * cosine + root) / a0,
+                side * 2.0 * amount * (less - side * more * cosine) / a0,
+                amount * (more - side * less * cosine - root) / a0,
+            ],
+            a: [
+                -side * 2.0 * (less + side * more * cosine) / a0,
+                (more + side * less * cosine - root) / a0,
+            ],
+        }
+    }
+
     /// Gain at `frequency`, in decibels.
     pub fn gain_db(&self, rate: f64, frequency: f64) -> f64 {
         let w = 2.0 * PI * frequency / rate;
@@ -82,6 +105,20 @@ impl Biquad {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shelf_gives_its_gain_on_its_side_and_nothing_on_the_other() {
+        for (gain, high) in [(4.0, true), (-3.0, true), (2.5, false), (-6.0, false)] {
+            let shelf = Coeffs::shelf(48_000.0, 1_000.0, gain, high);
+            let (far, other) = if high { (16_000.0, 40.0) } else { (40.0, 16_000.0) };
+            assert!((shelf.gain_db(48_000.0, far) - gain).abs() < 0.1, "{gain} {high}");
+            assert!(shelf.gain_db(48_000.0, other).abs() < 0.1, "{gain} {high}");
+            assert!(
+                (shelf.gain_db(48_000.0, 1_000.0) - gain / 2.0).abs() < 0.1,
+                "{gain} {high}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

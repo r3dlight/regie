@@ -1,6 +1,7 @@
 //! What the tool says: the table of what was decided for each track, and the figures of the mix
 //! before and after, in French or in English.
 
+use crate::chain::{Device, Reading, Style, Summary};
 use crate::dawproject::Band;
 use crate::mix::{Figures, Mix, MixError, Remark, Track};
 use crate::roles::Role;
@@ -97,7 +98,7 @@ pub fn hertz(frequency: f64) -> String {
 fn row(lang: Lang, track: &Track) -> [String; 8] {
     let high_pass = track.bands.iter().find_map(|band| match band {
         Band::HighPass { frequency } => Some(hertz(*frequency)),
-        Band::Bell { .. } => None,
+        Band::Bell { .. } | Band::Shelf { .. } => None,
     });
     let cuts: Vec<String> = track
         .bands
@@ -106,6 +107,16 @@ fn row(lang: Lang, track: &Track) -> [String; 8] {
             Band::Bell { frequency, gain_db, .. } => {
                 Some(format!("{} dB @ {}", lang.signed(*gain_db), hertz(*frequency)))
             }
+            Band::Shelf {
+                frequency,
+                gain_db,
+                high,
+            } => Some(format!(
+                "{} dB {} {}",
+                lang.signed(*gain_db),
+                if *high { ">" } else { "<" },
+                hertz(*frequency)
+            )),
             Band::HighPass { .. } => None,
         })
         .collect();
@@ -308,6 +319,39 @@ pub fn warnings(lang: Lang, mix: &Mix) -> Vec<String> {
             .to_string(),
         );
     }
+    if let Some(grid) = mix.grid {
+        match grid.fit {
+            Some(fit) if !grid.trusted() => lines.push(format!(
+                "{} ({:.0} %) : {}",
+                lang.pick(
+                    "Les pistes ne jouent pas sur une grille de ce tempo",
+                    "The tracks do not play on a grid of this tempo"
+                ),
+                fit * 100.0,
+                lang.pick(
+                    "les voix n'ont pas été calées. Vérifiez le tempo.",
+                    "the vocals were not put in time. Check the tempo."
+                )
+            )),
+            Some(fit) => lines.push(format!(
+                "{} {:.0} %, {} {} ms.",
+                lang.pick(
+                    "Grille du calage : lue sur les autres pistes, qui s'y tiennent à",
+                    "Grid for the timing: read from the other tracks, which sit on it at"
+                ),
+                fit * 100.0,
+                lang.pick("décalée de", "offset by"),
+                lang.signed(grid.offset * 1000.0)
+            )),
+            None => lines.push(
+                lang.pick(
+                    "Grille du calage : celle du tempo, faute d'autres pistes pour la vérifier.",
+                    "Grid for the timing: that of the tempo, for want of other tracks to check it against.",
+                )
+                .to_string(),
+            ),
+        }
+    }
     if mix.raw_peak_db > 0.0 {
         lines.push(format!(
             "{} {} dBFS.",
@@ -318,6 +362,118 @@ pub fn warnings(lang: Lang, mix: &Mix) -> Vec<String> {
             lang.signed(mix.raw_peak_db)
         ));
     }
+    lines
+}
+
+/// The name of a vocal style.
+pub fn style(lang: Lang, style: Style) -> &'static str {
+    match style {
+        Style::Natural => lang.pick("naturel", "natural"),
+        Style::Modern => lang.pick("moderne", "modern"),
+        Style::Vintage => "vintage",
+        Style::Intimate => lang.pick("intime", "intimate"),
+        Style::Spoken => lang.pick("parlé, rap", "spoken, rap"),
+    }
+}
+
+/// The major scale on a root (0 for C) and its relative minor, which holds the same notes.
+pub fn scale(lang: Lang, root: u8) -> String {
+    const FR: [&str; 12] = [
+        "do", "do♯", "ré", "mi♭", "mi", "fa", "fa♯", "sol", "la♭", "la", "si♭", "si",
+    ];
+    const EN: [&str; 12] = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
+    let (major, minor) = (root as usize % 12, (root as usize + 9) % 12);
+    match lang {
+        Lang::Fr => format!("{} majeur / {} mineur", FR[major], FR[minor]),
+        Lang::En => format!("{} major / {} minor", EN[major], EN[minor]),
+    }
+}
+
+/// What one plugin was set to do, in a line.
+pub fn device(lang: Lang, device: &Device) -> String {
+    let percent = |share: f64| format!("{:.0} %", share * 100.0);
+    match &device.summary {
+        Summary::Tuned {
+            root,
+            notes,
+            moved,
+            strength,
+        } => format!(
+            "Tessiture : {}, {notes} notes, {moved} {} {}",
+            match root {
+                Some(root) => scale(lang, *root),
+                None => lang.pick("tous les demi-tons", "every semitone").to_string(),
+            },
+            lang.pick("ramenées vers leur note à", "brought towards their note by"),
+            percent(*strength)
+        ),
+        Summary::Cleaned {
+            noise_db,
+            breath_db,
+            sibilance_db,
+        } => format!(
+            "Épure : {} −{}, {} −{}, {} −{} dB",
+            lang.pick("bruit", "noise"),
+            lang.plain(*noise_db),
+            lang.pick("respirations", "breaths"),
+            lang.plain(*breath_db),
+            lang.pick("sifflantes", "sibilants"),
+            lang.plain(*sibilance_db)
+        ),
+        Summary::Compressed {
+            reading,
+            threshold_db,
+            ratio,
+            reduction_db,
+            makeup_db,
+        } => format!(
+            "Relief : {}, {} {} dB, {} {}:1, −{} dB {}, {} {} dB",
+            match reading {
+                Reading::Clean => lang.pick("Net", "Clean"),
+                Reading::Velvet => lang.pick("Velours", "Velvet"),
+                Reading::Vintage => "Vintage",
+            },
+            lang.pick("seuil", "threshold"),
+            lang.signed(*threshold_db),
+            lang.pick("taux", "ratio"),
+            lang.plain(*ratio),
+            lang.plain(*reduction_db),
+            lang.pick("sur les moments forts", "off the loud moments"),
+            lang.pick("gain", "make-up"),
+            lang.signed(*makeup_db)
+        ),
+    }
+}
+
+/// How a voice was put in time, in a line; nothing if it was not looked at.
+pub fn timing(lang: Lang, track: &Track) -> Option<String> {
+    let aligned = track.aligned.as_ref()?;
+    Some(if aligned.moved() {
+        format!(
+            "{} {} {}, {} {} : {} → {} ms {}",
+            lang.pick("Calage :", "Timing:"),
+            aligned.pieces.len(),
+            lang.pick("morceaux", "pieces"),
+            aligned.within_reach,
+            lang.pick("départs à portée d'une ligne", "starts within reach of a line"),
+            lang.plain(aligned.was_off_ms),
+            lang.plain(aligned.is_off_ms),
+            lang.pick("d'écart en moyenne", "off on average")
+        )
+    } else {
+        format!(
+            "{} {} {}",
+            lang.pick("Calage : rien à déplacer,", "Timing: nothing to move,"),
+            aligned.starts,
+            lang.pick("départs lus", "starts read")
+        )
+    })
+}
+
+/// Everything done to a track before the faders: its timing, then its plugins in order.
+pub fn treatment(lang: Lang, track: &Track) -> Vec<String> {
+    let mut lines: Vec<String> = timing(lang, track).into_iter().collect();
+    lines.extend(track.devices.iter().map(|plugin| device(lang, plugin)));
     lines
 }
 
@@ -390,6 +546,20 @@ pub fn text(lang: Lang, mix: &Mix, bpm: f64) -> String {
         lang.number(format!("{bpm}"))
     );
     out.push_str(&table(lang, &mix.tracks));
+    let treated: Vec<&Track> = mix
+        .tracks
+        .iter()
+        .filter(|track| !treatment(lang, track).is_empty())
+        .collect();
+    if !treated.is_empty() {
+        let _ = writeln!(out, "\n{}", lang.pick("Calage et plugins", "Timing and plugins"));
+        for track in treated {
+            let _ = writeln!(out, "  {}", track.name);
+            for line in treatment(lang, track) {
+                let _ = writeln!(out, "    {line}");
+            }
+        }
+    }
     let _ = writeln!(out, "\n{}", lang.pick("Le mix, mesuré", "The mix, measured"));
     figures(lang, &mut out, &mix.was, &mix.is);
     remarks(lang, &mut out, mix);

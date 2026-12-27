@@ -1,3 +1,5 @@
+pub mod align;
+pub mod chain;
 pub mod dawproject;
 pub mod demo;
 pub mod filters;

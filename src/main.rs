@@ -22,10 +22,18 @@ Elle écrit, dans le dossier de sortie :
 
 Options
   -o, --out <dossier>     dossier de sortie (par défaut : « regie » dans le dossier des pistes)
-      --bpm <tempo>       tempo du projet (120 par défaut) ; ne le changez pas ensuite dans l'hôte
+      --bpm <tempo>       tempo du morceau (120 par défaut) ; ne le changez pas ensuite dans l'hôte.
+                          Donné, les voix sont calées sur la grille de ce tempo
+      --align <%>         part du chemin que les voix font vers la grille (50 par défaut, 0 : aucun)
+      --grid 8|16         grille du calage : croches ou doubles croches (16 par défaut)
+      --voice <style>     traitement des voix : naturel (par défaut), moderne, vintage, intime, parle
+      --amount <%>        dose de ce traitement (100 par défaut, de 0 à 150)
+      --tune <%>          part du chemin que les notes font vers leur gamme (50 par défaut, 0 : aucun)
+      --no-plugins        ni Tessiture, ni Épure, ni Relief sur les pistes
       --role <mot>=<rôle> rôle des pistes dont le nom contient ce mot. Rôles : voix, choeurs,
                           kick, snare, batterie, basse, guitare, claviers, autre
-      --ride <qui>        suivi du fader : lead (la voix, par défaut), all (toutes), none
+      --ride <qui>        suivi du fader : all (toutes les pistes, par défaut), lead (la voix), none
+      --ride-depth <%>    ampleur du suivi (100 par défaut, de 50 à 200)
       --no-filters        pas de coupe-bas
       --no-eq             pas de coupes pour dégager la voix et la grosse caisse
       --no-pan            tout au centre
@@ -50,10 +58,19 @@ It writes, in the output folder:
 
 Options
   -o, --out <folder>      output folder (default: \"regie\" in the folder of the stems)
-      --bpm <tempo>       tempo of the project (120 by default); do not change it in the host later
+      --bpm <tempo>       tempo of the song (120 by default); do not change it in the host later.
+                          When given, the vocals are put on the grid of that tempo
+      --align <%>         share of the way the vocals go to the grid (50 by default, 0 for none)
+      --grid 8|16         grid they are put on: eighth or sixteenth notes (16 by default)
+      --voice <style>     treatment of the vocals: natural (the default), modern, vintage, intimate,
+                          spoken
+      --amount <%>        how much of that treatment (100 by default, from 0 to 150)
+      --tune <%>          share of the way the notes go to their scale (50 by default, 0 for none)
+      --no-plugins        no Tessiture, Épure or Relief on the tracks
       --role <word>=<role> role of the tracks whose name holds this word. Roles: lead, backing,
                           kick, snare, drums, bass, guitar, keys, other
-      --ride <who>        fader moves: lead (the vocal, the default), all, none
+      --ride <who>        fader moves: all (every track, the default), lead (the vocal), none
+      --ride-depth <%>    how far the moves go (100 by default, from 50 to 200)
       --no-filters        no high-pass filters
       --no-eq             no cuts to make room for the vocal and the kick drum
       --no-pan            everything in the middle
@@ -68,6 +85,9 @@ struct Args {
     inputs: Vec<PathBuf>,
     out: Option<PathBuf>,
     bpm: f64,
+    /// Whether the tempo was given: the vocals are only put in time against a tempo that was.
+    bpm_given: bool,
+    align: f64,
     roles: Vec<(String, Role)>,
     options: Options,
     link: bool,
@@ -82,8 +102,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
         inputs: Vec::new(),
         out: None,
         bpm: 120.0,
+        bpm_given: false,
+        align: 0.5,
         roles: Vec::new(),
-        options: Options::default(),
+        options: Options::assisted(),
         link: false,
         demo: None,
         lang: Lang::of_system(),
@@ -125,6 +147,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "-o" | "--out" => parsed.out = Some(PathBuf::from(value(arg)?)),
             "--bpm" => {
                 parsed.bpm = number(arg, value(arg)?)?;
+                parsed.bpm_given = true;
                 if !(20.0..=666.0).contains(&parsed.bpm) {
                     return Err(lang
                         .pick("--bpm : entre 20 et 666", "--bpm: between 20 and 666")
@@ -163,6 +186,43 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     other => return Err(format!("--ride {other} : lead / all / none")),
                 }
             }
+            "--align" | "--amount" | "--tune" | "--ride-depth" => {
+                let share = number(arg, value(arg)?)? / 100.0;
+                let (slot, most, least) = match arg.as_str() {
+                    "--align" => (&mut parsed.align, 1.0, 0.0),
+                    "--amount" => (&mut parsed.options.amount, regie::chain::MOST, 0.0),
+                    "--tune" => (&mut parsed.options.tune, 1.0, 0.0),
+                    _ => (&mut parsed.options.ride_depth, 2.0, 0.5),
+                };
+                if !(least..=most).contains(&share) {
+                    return Err(format!(
+                        "{arg} : {} {:.0} {} {:.0}",
+                        lang.pick("entre", "between"),
+                        least * 100.0,
+                        lang.pick("et", "and"),
+                        most * 100.0
+                    ));
+                }
+                *slot = share;
+            }
+            "--grid" => {
+                parsed.options.per_beat = match value(arg)?.as_str() {
+                    "8" => 2,
+                    "16" => 4,
+                    other => return Err(format!("--grid {other} : 8 / 16")),
+                }
+            }
+            "--voice" => {
+                let text = value(arg)?;
+                parsed.options.voice = regie::chain::Style::from_key(&text.to_lowercase()).ok_or(format!(
+                    "--voice {text} : {}",
+                    lang.pick(
+                        "naturel, moderne, vintage, intime ou parle",
+                        "natural, modern, vintage, intimate or spoken"
+                    )
+                ))?;
+            }
+            "--no-plugins" => parsed.options.plugins = false,
             "--no-filters" => parsed.options.filters = false,
             "--no-eq" => parsed.options.masking = false,
             "--no-pan" => parsed.options.pan = false,
@@ -233,7 +293,12 @@ fn run(args: &Args) -> Result<(), String> {
         sources.len(),
         lang.pick("pistes", "tracks")
     );
-    let mix = mix::mix(&sources, &args.options).map_err(|error| report::mix_error(lang, &error))?;
+    let options = Options {
+        bpm: args.bpm,
+        align: if args.bpm_given { args.align } else { 0.0 },
+        ..args.options
+    };
+    let mix = mix::mix(&sources, &options).map_err(|error| report::mix_error(lang, &error))?;
     let written = output::write(&mix, &out, &title, args.bpm, args.link, lang)?;
     print!("{}", report::text(lang, &mix, args.bpm));
     println!("\n{}", lang.pick("Écrit dans", "Written to"));

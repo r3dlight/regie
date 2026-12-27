@@ -8,6 +8,8 @@
 //! Nothing here judges whether the result sounds good. The rules bring a mix to a balanced
 //! starting point by the measures of the literature; the figures they aim at are in [`Rules`].
 
+use crate::align::{self, Aligned, Grid};
+use crate::chain::{self, Device, Style};
 use crate::dawproject::{Band, HIGH_PASS_Q};
 use crate::filters::{Biquad, Coeffs};
 use crate::loudness::{self, lufs, Measure};
@@ -15,6 +17,7 @@ use crate::roles::Role;
 use crate::spectrum::{self, db, BANDS};
 use crate::wav::{self, Audio, WavError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Which tracks get fader moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,21 +32,57 @@ pub enum Ride {
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub ride: Ride,
+    /// How far the rides go: 1 is the measure of [`Rules`], 0.5 half of it, 2 twice.
+    pub ride_depth: f64,
     pub filters: bool,
     pub masking: bool,
     pub pan: bool,
     /// Where the highest peak of the mix is put, in dBFS.
     pub peak_db: f64,
+    /// Tempo of the song, for the grid the voices are put on.
+    pub bpm: f64,
+    /// How far the voices are slid to the grid: 0 for not at all, 1 for all the way.
+    pub align: f64,
+    /// Lines of the grid in a beat: 2 for eighth notes, 4 for sixteenths.
+    pub per_beat: u32,
+    /// Whether the tracks go through the plugins they need, which are then written on them.
+    pub plugins: bool,
+    /// What is wanted of the voices, how much of it, and how far they are tuned to their scale
+    /// (0 for not at all, 1 for all the way).
+    pub voice: Style,
+    pub amount: f64,
+    pub tune: f64,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
-            ride: Ride::Lead,
+            ride: Ride::All,
+            ride_depth: 1.0,
             filters: true,
             masking: true,
             pan: true,
             peak_db: -6.0,
+            bpm: 120.0,
+            align: 0.0,
+            per_beat: 4,
+            plugins: false,
+            voice: Style::Natural,
+            amount: 1.0,
+            tune: 0.0,
+        }
+    }
+}
+
+impl Options {
+    /// Everything Régie can do, as the programs offer it: the mix of [`Options::default`], with
+    /// the voices put in time and tuned half of the way, and the plugins where they are needed.
+    pub fn assisted() -> Self {
+        Self {
+            align: 0.5,
+            plugins: chain::AVAILABLE,
+            tune: 0.5,
+            ..Self::default()
         }
     }
 }
@@ -131,6 +170,9 @@ impl Rules {
     /// The same for the other tracks, around their own level. Choices.
     pub const OTHER_RIDE: f64 = 1.5;
     pub const OTHER_RIDE_SHARE: f64 = 0.4;
+    /// The deepest and the shallowest the rides can be asked to go, as a factor on the reaches and
+    /// the shares above. A share never passes the whole of the wandering.
+    pub const RIDE_DEPTHS: (f64, f64) = (0.5, 2.0);
     /// Seconds of sound the loudness is read over for the rides: the short-term loudness of
     /// EBU R 128, as in the fader control of Mansbridge, Finn and Reiss.
     pub const RIDE_WINDOW: f64 = 3.0;
@@ -211,6 +253,15 @@ pub struct Track {
     pub bands: Vec<Band>,
     pub ride: Vec<(f64, f64)>,
     pub remarks: Vec<Remark>,
+    /// How the voice was cut and slid to the grid, if it was looked at.
+    pub aligned: Option<Aligned>,
+    /// The plugins of the track, set, in the order the sound goes through them; the equaliser
+    /// comes after.
+    pub devices: Vec<Device>,
+    /// The sound as the pieces and the plugins leave it, if they changed it.
+    treated: Option<Arc<Audio>>,
+    /// Where the sounds of the track start, in seconds, with a weight each.
+    starts: Vec<(f64, f64)>,
     /// K-weighted power in each tenth of a second, filters in, fader at zero.
     power: Vec<f64>,
     /// The same by band.
@@ -245,6 +296,9 @@ pub struct Mix {
     pub is: Figures,
     /// What the stems add up to with every fader at zero: its peak in dBFS.
     pub raw_peak_db: f64,
+    /// The grid the voices were put on, or would have been had the other tracks sat on it;
+    /// `None` if that was not asked.
+    pub grid: Option<Grid>,
 }
 
 fn amplitude_db(value: f64) -> f64 {
@@ -267,6 +321,11 @@ fn filtered(channel: &[f32], bands: &[Band], rate: u32) -> Vec<f32> {
             Biquad::new(match *band {
                 Band::HighPass { frequency } => Coeffs::high_pass(rate as f64, frequency, HIGH_PASS_Q),
                 Band::Bell { frequency, q, gain_db } => Coeffs::bell(rate as f64, frequency, q, gain_db),
+                Band::Shelf {
+                    frequency,
+                    gain_db,
+                    high,
+                } => Coeffs::shelf(rate as f64, frequency, gain_db, high),
             })
         })
         .collect();
@@ -441,6 +500,15 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
             spectrum::bands(&heard, audio.rate),
         )
     };
+    // What plays the rhythm says where the grid is.
+    let mut starts = Vec::new();
+    if options.align > 0.0 && loudness.is_some() && !matches!(role, Role::Lead | Role::Backing) {
+        let level = align::envelope(&align::mono(&audio.channels), audio.rate);
+        starts = align::starts(&level)
+            .iter()
+            .map(|start| (start.at as f64 * align::HOP, start.rise as f64))
+            .collect();
+    }
     let track = Track {
         name: source.name.clone(),
         path: source.path.clone(),
@@ -456,6 +524,10 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         bands,
         ride: Vec::new(),
         remarks,
+        aligned: None,
+        devices: Vec::new(),
+        treated: None,
+        starts,
         power,
         spectrum,
     };
@@ -463,6 +535,14 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
 }
 
 impl Track {
+    /// The sound of the track as the mix takes it: after its pieces and its plugins.
+    fn sound(&self) -> Result<Arc<Audio>, MixError> {
+        match &self.treated {
+            Some(audio) => Ok(audio.clone()),
+            None => load(&self.path).map(Arc::new),
+        }
+    }
+
     fn sounds(&self) -> bool {
         self.loudness.is_some()
     }
@@ -600,7 +680,7 @@ fn make_room(tracks: &mut [Track]) -> bool {
 fn measure_again(tracks: &mut [Track], changed: &[bool]) -> Result<(), MixError> {
     let again: Vec<usize> = (0..tracks.len()).filter(|&index| changed[index]).collect();
     let results = in_parallel(&again, |&index| {
-        let audio = load(&tracks[index].path)?;
+        let audio = tracks[index].sound()?;
         let heard = as_heard(&audio, &tracks[index].bands);
         Ok((
             loudness::weighted_power(&heard, audio.rate, Measure::TRACK),
@@ -750,6 +830,11 @@ fn rides(tracks: &[Track], options: &Options, length: usize) -> Vec<Vec<f64>> {
         return rides;
     }
     let window = (Rules::RIDE_WINDOW / loudness::HOP) as usize;
+    let depth = options.ride_depth.clamp(Rules::RIDE_DEPTHS.0, Rules::RIDE_DEPTHS.1);
+    let (other_share, lead_share) = (
+        (Rules::OTHER_RIDE_SHARE * depth).min(1.0),
+        (Rules::LEAD_RIDE_SHARE * depth).min(1.0),
+    );
     if options.ride == Ride::All {
         for (track, ride_of) in tracks
             .iter()
@@ -774,10 +859,10 @@ fn rides(tracks: &[Track], options: &Options, length: usize) -> Vec<Vec<f64>> {
                         .get(n)
                         .copied()
                         .unwrap_or(false)
-                        .then(|| Rules::OTHER_RIDE_SHARE * (usual - level[n]))
+                        .then(|| other_share * (usual - level[n]))
                 })
                 .collect();
-            *ride_of = ride(&wanted, Rules::OTHER_RIDE);
+            *ride_of = ride(&wanted, Rules::OTHER_RIDE * depth);
         }
     }
     // The vocal last, against the backing as the other rides leave it.
@@ -785,9 +870,9 @@ fn rides(tracks: &[Track], options: &Options, length: usize) -> Vec<Vec<f64>> {
     if let Some((usual, _)) = wander(&ratio) {
         let wanted: Vec<Option<f64>> = ratio
             .iter()
-            .map(|ratio| ratio.map(|ratio| Rules::LEAD_RIDE_SHARE * (usual - ratio)))
+            .map(|ratio| ratio.map(|ratio| lead_share * (usual - ratio)))
             .collect();
-        let curve = ride(&wanted, Rules::LEAD_RIDE);
+        let curve = ride(&wanted, Rules::LEAD_RIDE * depth);
         for (track, ride_of) in tracks.iter().zip(rides.iter_mut()) {
             if track.sounds() && track.role == Role::Lead {
                 *ride_of = curve.clone();
@@ -980,6 +1065,52 @@ fn sampled(points: &[(f64, f64)], length: usize) -> Vec<f64> {
         .collect()
 }
 
+/// Puts a voice in time, runs a track through the plugins it needs, and measures it again as
+/// it then sounds.
+fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Track, MixError> {
+    let voice = matches!(track.role, Role::Lead | Role::Backing);
+    let mut audio = load(&track.path)?;
+    let mut track = track.clone();
+    let mut changed = false;
+    if let Some(grid) = grid.filter(|grid| voice && grid.trusted()) {
+        let aligned = align::align(&align::mono(&audio.channels), audio.rate, grid, options.align);
+        if aligned.moved() {
+            audio.channels = align::render(&audio.channels, &aligned);
+            changed = true;
+        }
+        track.aligned = Some(aligned);
+    }
+    let mut tone = Vec::new();
+    if options.plugins {
+        let treatment = if voice {
+            chain::voice(&mut audio, options.voice, options.amount, options.tune)
+        } else {
+            chain::instrument(&mut audio, track.role)
+        };
+        changed |= !treatment.devices.is_empty() || !treatment.tone.is_empty();
+        track.devices = treatment.devices;
+        tone = treatment.tone;
+    }
+    if !changed {
+        return Ok(track);
+    }
+    let raw = as_heard(&audio, &[]);
+    let mut bands = Vec::new();
+    if options.filters {
+        if let Some(frequency) = corner(&totals(&spectrum::bands(&raw, audio.rate)), track.role) {
+            bands.push(Band::HighPass { frequency });
+        }
+    }
+    bands.extend(tone);
+    let heard = as_heard(&audio, &bands);
+    track.power = loudness::weighted_power(&heard, audio.rate, Measure::TRACK);
+    track.spectrum = spectrum::bands(&heard, audio.rate);
+    track.centroid = centroid(&totals(&track.spectrum));
+    track.bands = bands;
+    track.treated = Some(Arc::new(audio));
+    Ok(track)
+}
+
 /// Reads the stems and proposes a mix of them.
 pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     if sources.is_empty() {
@@ -1013,6 +1144,21 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
                 &heard,
             );
             tracks.push(track);
+        }
+    }
+    // Second pass, if asked: the voices are put on the grid that the other tracks play on, and
+    // each track goes through the plugins it needs. From here on the tracks are what comes out.
+    let grid = (options.align > 0.0 && options.bpm > 0.0).then(|| {
+        let played: Vec<(f64, f64)> = tracks.iter().flat_map(|track| track.starts.iter().copied()).collect();
+        Grid::read(options.bpm, options.per_beat, &played)
+    });
+    if grid.is_some() || options.plugins {
+        let sounding: Vec<usize> = (0..tracks.len()).filter(|&index| tracks[index].sounds()).collect();
+        for chunk in sounding.chunks(std::thread::available_parallelism().map_or(2, |count| count.get())) {
+            let results = in_parallel(chunk, |&index| treated(&tracks[index], options, grid.as_ref()));
+            for (&index, result) in chunk.iter().zip(results) {
+                tracks[index] = result?;
+            }
         }
     }
     let frames = raw_rest[0].len();
@@ -1106,7 +1252,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     {
         let sounding: Vec<&Track> = tracks.iter().filter(|track| track.sounds()).collect();
         for chunk in sounding.chunks(std::thread::available_parallelism().map_or(2, |count| count.get())) {
-            let results = in_parallel(chunk, |track| load(&track.path).map(|audio| rendered(track, &audio)));
+            let results = in_parallel(chunk, |track| track.sound().map(|audio| rendered(track, &audio)));
             for (track, result) in chunk.iter().zip(results) {
                 add(if track.role == Role::Lead { &mut lead } else { &mut rest }, &result?);
             }
@@ -1172,6 +1318,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
         },
         is,
         raw_peak_db,
+        grid,
     })
 }
 
@@ -1371,7 +1518,7 @@ mod tests {
             filters: false,
             masking: false,
             pan: false,
-            peak_db: -6.0,
+            ..Options::default()
         };
         let mix = mix(&folder.song(18.0), &options).unwrap();
         for track in &mix.tracks {
@@ -1480,6 +1627,34 @@ mod tests {
             assert_eq!(left > right, pan < 0.0);
         }
         assert!(pan_gains(1.0).0.abs() < 1e-12);
+    }
+
+    #[test]
+    fn with_everything_on_the_voices_are_timed_and_treated_and_the_mix_still_holds() {
+        let folder = Folder::new("assisted");
+        let options = Options {
+            bpm: demo::BPM,
+            ..Options::assisted()
+        };
+        let mix = mix(&folder.song(24.0), &options).unwrap();
+        let grid = mix.grid.unwrap();
+        assert!(grid.trusted() && grid.fit.unwrap() > 0.8, "{grid:?}");
+        let voice = by_name(&mix, "08 Voix");
+        assert!(voice.aligned.is_some());
+        if chain::AVAILABLE {
+            let names: Vec<&str> = voice.devices.iter().map(|device| device.name).collect();
+            assert_eq!(names, ["Tessiture", "Epure", "Relief"]);
+            assert!(by_name(&mix, "01 Kick").devices.is_empty(), "the drums are left alone");
+        }
+        let (level, _) = mix.is.lead.unwrap();
+        assert!(level.abs() <= 0.5, "{level}");
+        assert!((mix.is.peak_db - options.peak_db).abs() <= 0.5);
+
+        // Against a tempo that is not the song's, nothing is moved.
+        let wrong = Options { bpm: 120.0, ..options };
+        let mix = super::mix(&folder.song(24.0), &wrong).unwrap();
+        assert!(!mix.grid.unwrap().trusted());
+        assert!(mix.tracks.iter().all(|track| track.aligned.is_none()));
     }
 
     #[test]
