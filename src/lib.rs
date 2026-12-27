@@ -3,6 +3,7 @@ pub mod demo;
 pub mod filters;
 pub mod loudness;
 pub mod mix;
+pub mod output;
 pub mod report;
 pub mod roles;
 pub mod spectrum;

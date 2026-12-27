@@ -6,8 +6,26 @@ rust-version = "1.88"
 description = "Reads the stems of a song and proposes a mix: faders, pans, filters and volume automation, written as a DAWproject file"
 license = "GPL-3.0-or-later"
 
+[features]
+default = ["gui"]
+# The window: `regie-gui`. Without it only the command-line tool is built, which needs no
+# system library.
+gui = ["dep:eframe", "dep:rfd", "dep:cpal"]
+
+[[bin]]
+name = "regie"
+path = "src/main.rs"
+
+[[bin]]
+name = "regie-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
+
 [dependencies]
 realfft = "3"
+eframe = { version = "0.31", optional = true, default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
+rfd = { version = "0.15", optional = true, default-features = false, features = ["xdg-portal", "async-std"] }
+cpal = { version = "0.15", optional = true }
 
 [profile.release]
 lto = "thin"

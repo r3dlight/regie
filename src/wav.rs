@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Sound in memory: one vector of samples per channel, all of the same length.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +123,29 @@ pub fn write(path: &Path, audio: &Audio) -> io::Result<()> {
         }
     }
     fs::File::create(path)?.write_all(&out)
+}
+
+fn is_wav(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("wave"))
+}
+
+/// The stems named on the command line: files, and the WAV files directly inside folders.
+pub fn find(inputs: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for input in inputs {
+        if input.is_dir() {
+            let mut inside: Vec<PathBuf> = fs::read_dir(input)?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.is_file() && is_wav(path))
+                .collect();
+            inside.sort();
+            found.extend(inside);
+        } else {
+            found.push(input.clone());
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

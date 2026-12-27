@@ -159,6 +159,8 @@ pub struct Source {
     pub name: String,
     pub path: PathBuf,
     pub role: Role,
+    /// The role was read from a word of the name that is only close to a known one.
+    pub near: bool,
 }
 
 /// What can stop the work before it starts.
@@ -181,6 +183,8 @@ pub enum Remark {
     FullScale,
     /// The role was guessed from the sound and not read from the name.
     Guessed,
+    /// The role was read from a word that is one letter away from a known one.
+    Near,
     /// The file is this many seconds shorter than the longest.
     Shorter(f64),
     /// The fader would have gone above what a mixer has (+6 dB), and stops there.
@@ -405,6 +409,9 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         .flatten()
         .fold(0.0f32, |peak, x| peak.max(x.abs())) as f64;
     let mut remarks = Vec::new();
+    if source.near {
+        remarks.push(Remark::Near);
+    }
     let mut role = source.role;
     if role == Role::Other {
         if let Some(guess) = guessed(&total, &raw_power) {
@@ -1192,6 +1199,7 @@ mod tests {
                 name: name.to_string(),
                 path,
                 role: roles::from_name(name),
+                near: false,
             }
         }
 
@@ -1509,6 +1517,7 @@ mod tests {
             name: "x".to_string(),
             path: folder.0.join("absent.wav"),
             role: Role::Other,
+            near: false,
         }];
         assert!(matches!(
             mix(&missing, &Options::default()),

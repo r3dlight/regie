@@ -1,11 +1,11 @@
 //! `regie`: reads the stems of a song and writes a proposed mix beside them.
 
-use regie::dawproject;
-use regie::mix::{self, MixError, Options, Ride, Source};
+use regie::mix::{self, Options, Ride, Source};
+use regie::output;
 use regie::report::{self, Lang};
 use regie::roles::{self, Role};
-use regie::wav::{self, WavError};
-use std::path::{Path, PathBuf};
+use regie::wav;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 const HELP_FR: &str = "\
@@ -186,50 +186,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(parsed)
 }
 
-fn is_wav(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("wave"))
-}
-
-/// The stems named on the command line: files, and the WAV files directly inside folders.
-fn stems(inputs: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    for input in inputs {
-        if input.is_dir() {
-            let mut inside: Vec<PathBuf> = std::fs::read_dir(input)?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.is_file() && is_wav(path))
-                .collect();
-            inside.sort();
-            found.extend(inside);
-        } else {
-            found.push(input.clone());
-        }
-    }
-    Ok(found)
-}
-
-fn wav_error(lang: Lang, error: &WavError) -> String {
-    match error {
-        WavError::Unreadable(why) => format!("{} ({why})", lang.pick("illisible", "cannot be read")),
-        WavError::NotWav => lang.pick("ce n'est pas un fichier WAV", "not a WAV file").to_string(),
-        WavError::Unsupported(format, bits) => format!(
-            "{} (format {format}, {bits} bits) ; {}",
-            lang.pick("codage non pris en charge", "encoding not supported"),
-            lang.pick(
-                "exportez en PCM 16/24/32 bits ou en flottant",
-                "export as 16/24/32-bit PCM or float"
-            )
-        ),
-        WavError::Empty => lang
-            .pick("le fichier ne contient aucun son", "the file holds no sound")
-            .to_string(),
-    }
-}
-
 fn run(args: &Args) -> Result<(), String> {
     let lang = args.lang;
-    let files = stems(&args.inputs).map_err(|error| error.to_string())?;
+    let files = wav::find(&args.inputs).map_err(|error| error.to_string())?;
     if files.is_empty() {
         return Err(lang.pick("Aucun fichier WAV trouvé.", "No WAV file found.").to_string());
     }
@@ -241,16 +200,18 @@ fn run(args: &Args) -> Result<(), String> {
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let lower = name.to_lowercase();
-            let role = args
+            let (read, reading) = roles::read(&name);
+            let given = args
                 .roles
                 .iter()
                 .rev()
                 .find(|(word, _)| lower.contains(word))
-                .map_or_else(|| roles::from_name(&name), |(_, role)| *role);
+                .map(|(_, role)| *role);
             Source {
                 name,
                 path: std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
-                role,
+                role: given.unwrap_or(read),
+                near: given.is_none() && reading == roles::Reading::Near,
             }
         })
         .collect();
@@ -264,82 +225,20 @@ fn run(args: &Args) -> Result<(), String> {
     }
 
     let first = &sources[0].path;
-    let folder = first.parent().map(Path::to_path_buf).unwrap_or_default();
-    let out = args.out.clone().unwrap_or_else(|| folder.join("regie"));
-    let title = folder
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "mix".to_string());
-
+    let out = args.out.clone().unwrap_or_else(|| output::default_folder(first));
+    let title = output::title(first);
     eprintln!(
         "{} {} {}…",
         lang.pick("Lecture de", "Reading"),
         sources.len(),
         lang.pick("pistes", "tracks")
     );
-    let mix = mix::mix(&sources, &args.options).map_err(|error| match error {
-        MixError::NoTracks => lang.pick("Aucune piste.", "No track.").to_string(),
-        MixError::Silence => lang
-            .pick("Toutes les pistes sont silencieuses.", "Every track is silent.")
-            .to_string(),
-        MixError::File(path, error) => format!("{} : {}", path.display(), wav_error(lang, &error)),
-        MixError::Rates(path, rate, expected) => format!(
-            "{} : {rate} Hz, {} {expected} Hz. {}",
-            path.display(),
-            lang.pick("les autres pistes sont à", "the other tracks are at"),
-            lang.pick(
-                "Exportez toutes les pistes à la même fréquence.",
-                "Export every track at the same rate."
-            )
-        ),
-    })?;
-
-    let io = |path: &Path, error: std::io::Error| format!("{} : {error}", path.display());
-    std::fs::create_dir_all(&out).map_err(|error| io(&out, error))?;
-    let report = report::text(lang, &mix, args.bpm);
-    let tracks: Vec<dawproject::Track> = mix
-        .tracks
-        .iter()
-        .filter(|track| track.loudness.is_some())
-        .map(|track| dawproject::Track {
-            name: track.name.clone(),
-            colour: track.role.colour(),
-            source: track.path.clone(),
-            channels: track.channels,
-            rate: track.rate,
-            seconds: track.seconds,
-            volume_db: track.volume_db,
-            pan: track.pan,
-            bands: track.bands.clone(),
-            ride: track.ride.clone(),
-        })
-        .collect();
-    let project = out.join(format!("{title}.dawproject"));
-    let comment = lang.pick(
-        "Mix proposé par Régie. Le rapport est à côté du projet.",
-        "Mix proposed by Régie. The report is beside the project.",
-    );
-    dawproject::write(&project, &tracks, args.bpm, args.link, &title, comment).map_err(|error| io(&project, error))?;
-    for (name, audio) in [(lang.before(), &mix.before), (lang.after(), &mix.after)] {
-        let path = out.join(name);
-        wav::write(&path, audio).map_err(|error| io(&path, error))?;
-    }
-    let path = out.join(lang.report());
-    std::fs::write(&path, &report).map_err(|error| io(&path, error))?;
-
-    print!("{report}");
+    let mix = mix::mix(&sources, &args.options).map_err(|error| report::mix_error(lang, &error))?;
+    let written = output::write(&mix, &out, &title, args.bpm, args.link, lang)?;
+    print!("{}", report::text(lang, &mix, args.bpm));
     println!("\n{}", lang.pick("Écrit dans", "Written to"));
-    for name in [
-        project
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        lang.after().to_string(),
-        lang.before().to_string(),
-        lang.report().to_string(),
-    ] {
-        println!("  {}", out.join(name).display());
+    for path in written {
+        println!("  {}", path.display());
     }
     Ok(())
 }

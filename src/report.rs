@@ -2,8 +2,9 @@
 //! before and after, in French or in English.
 
 use crate::dawproject::Band;
-use crate::mix::{Figures, Mix, Remark, Track};
+use crate::mix::{Figures, Mix, MixError, Remark, Track};
 use crate::roles::Role;
+use crate::wav::WavError;
 use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,16 +68,16 @@ impl Lang {
         }
     }
 
-    fn signed(self, value: f64) -> String {
+    pub fn signed(self, value: f64) -> String {
         self.number(format!("{:+.1}", (value * 10.0).round() / 10.0 + 0.0))
     }
 
-    fn plain(self, value: f64) -> String {
+    pub fn plain(self, value: f64) -> String {
         self.number(format!("{:.1}", (value * 10.0).round() / 10.0 + 0.0))
     }
 }
 
-fn pan(lang: Lang, pan: f64) -> String {
+pub fn pan(lang: Lang, pan: f64) -> String {
     let percent = (pan.abs() * 100.0).round() as i32;
     match percent {
         0 => lang.pick("centre", "centre").to_string(),
@@ -85,7 +86,7 @@ fn pan(lang: Lang, pan: f64) -> String {
     }
 }
 
-fn hertz(frequency: f64) -> String {
+pub fn hertz(frequency: f64) -> String {
     if frequency >= 1_000.0 {
         format!("{:.1} kHz", frequency / 1_000.0)
     } else {
@@ -240,51 +241,60 @@ fn figures(lang: Lang, out: &mut String, was: &Figures, is: &Figures) {
     );
 }
 
-fn remarks(lang: Lang, out: &mut String, mix: &Mix) {
-    let mut lines = Vec::new();
-    for track in &mix.tracks {
-        for remark in &track.remarks {
-            let text = match remark {
-                Remark::Silent => lang
-                    .pick(
-                        "ne contient que du silence : laissée hors du mix.",
-                        "holds nothing but silence: left out of the mix.",
-                    )
-                    .to_string(),
-                Remark::FullScale => lang
-                    .pick(
-                        "atteint le maximum numérique : elle a peut-être été écrêtée avant d'arriver ici.",
-                        "reaches full scale: it may have been clipped before it got here.",
-                    )
-                    .to_string(),
-                Remark::Guessed => format!(
-                    "{} « {} » {}",
-                    lang.pick("rôle", "role"),
-                    lang.role(track.role),
-                    lang.pick(
-                        "deviné d'après le son, le nom ne dit rien. --role le corrige.",
-                        "guessed from the sound, the name says nothing. --role sets it right."
-                    )
-                ),
-                Remark::Shorter(seconds) => format!(
-                    "{} {} s {}",
-                    lang.pick("plus courte de", "shorter by"),
-                    lang.plain(*seconds),
-                    lang.pick(
-                        "que la plus longue ; elle est placée au début.",
-                        "than the longest; it is placed at the start."
-                    )
-                ),
-                Remark::FaderAtTop => lang
-                    .pick(
-                        "son fader aurait dépassé +6 dB : tout le mix est baissé pour qu'il y tienne.",
-                        "its fader would have gone over +6 dB: the whole mix is lowered so that it fits.",
-                    )
-                    .to_string(),
-            };
-            lines.push(format!("  {} : {text}", track.name));
-        }
+/// What a remark on a track says.
+pub fn remark(lang: Lang, track: &Track, remark: &Remark) -> String {
+    match remark {
+        Remark::Silent => lang
+            .pick(
+                "ne contient que du silence : laissée hors du mix.",
+                "holds nothing but silence: left out of the mix.",
+            )
+            .to_string(),
+        Remark::FullScale => lang
+            .pick(
+                "atteint le maximum numérique : elle a peut-être été écrêtée avant d'arriver ici.",
+                "reaches full scale: it may have been clipped before it got here.",
+            )
+            .to_string(),
+        Remark::Near => format!(
+            "{} « {} » {}",
+            lang.pick("rôle", "role"),
+            lang.role(track.role),
+            lang.pick(
+                "lu dans un mot du nom qui y ressemble à une lettre près.",
+                "read from a word of the name that is one letter away."
+            )
+        ),
+        Remark::Guessed => format!(
+            "{} « {} » {}",
+            lang.pick("rôle", "role"),
+            lang.role(track.role),
+            lang.pick(
+                "deviné d'après le son, le nom ne dit rien.",
+                "guessed from the sound, the name says nothing."
+            )
+        ),
+        Remark::Shorter(seconds) => format!(
+            "{} {} s {}",
+            lang.pick("plus courte de", "shorter by"),
+            lang.plain(*seconds),
+            lang.pick(
+                "que la plus longue ; elle est placée au début.",
+                "than the longest; it is placed at the start."
+            )
+        ),
+        Remark::FaderAtTop => lang
+            .pick(
+                "son fader aurait dépassé +6 dB : tout le mix est baissé pour qu'il y tienne.",
+                "its fader would have gone over +6 dB: the whole mix is lowered so that it fits.",
+            )
+            .to_string(),
     }
+}
+
+/// What is odd about the mix as a whole.
+pub fn warnings(lang: Lang, mix: &Mix) -> Vec<String> {
+    let mut lines = Vec::new();
     if !mix
         .tracks
         .iter()
@@ -292,15 +302,15 @@ fn remarks(lang: Lang, out: &mut String, mix: &Mix) {
     {
         lines.push(
             lang.pick(
-                "  Aucune piste de voix reconnue : pas de place faite à la voix ni de suivi. --role nom=voix en désigne une.",
-                "  No lead vocal recognised: no room made for it and no fader moves. --role name=lead names one.",
+                "Aucune piste de voix reconnue : pas de place faite à la voix ni de suivi du fader.",
+                "No lead vocal recognised: no room made for it and no fader moves.",
             )
             .to_string(),
         );
     }
     if mix.raw_peak_db > 0.0 {
         lines.push(format!(
-            "  {} {} dBFS.",
+            "{} {} dBFS.",
             lang.pick(
                 "Les pistes additionnées telles quelles écrêtent : crête à",
                 "The stems added as they are clip: peak at"
@@ -308,6 +318,55 @@ fn remarks(lang: Lang, out: &mut String, mix: &Mix) {
             lang.signed(mix.raw_peak_db)
         ));
     }
+    lines
+}
+
+/// What stopped a mix, in words a musician can act on.
+pub fn mix_error(lang: Lang, error: &MixError) -> String {
+    match error {
+        MixError::NoTracks => lang.pick("Aucune piste.", "No track.").to_string(),
+        MixError::Silence => lang
+            .pick("Toutes les pistes sont silencieuses.", "Every track is silent.")
+            .to_string(),
+        MixError::File(path, error) => format!("{} : {}", path.display(), wav_error(lang, error)),
+        MixError::Rates(path, rate, expected) => format!(
+            "{} : {rate} Hz, {} {expected} Hz. {}",
+            path.display(),
+            lang.pick("les autres pistes sont à", "the other tracks are at"),
+            lang.pick(
+                "Exportez toutes les pistes à la même fréquence.",
+                "Export every track at the same rate."
+            )
+        ),
+    }
+}
+
+fn wav_error(lang: Lang, error: &WavError) -> String {
+    match error {
+        WavError::Unreadable(why) => format!("{} ({why})", lang.pick("illisible", "cannot be read")),
+        WavError::NotWav => lang.pick("ce n'est pas un fichier WAV", "not a WAV file").to_string(),
+        WavError::Unsupported(format, bits) => format!(
+            "{} (format {format}, {bits} bits) ; {}",
+            lang.pick("codage non pris en charge", "encoding not supported"),
+            lang.pick(
+                "exportez en PCM 16/24/32 bits ou en flottant",
+                "export as 16/24/32-bit PCM or float"
+            )
+        ),
+        WavError::Empty => lang
+            .pick("le fichier ne contient aucun son", "the file holds no sound")
+            .to_string(),
+    }
+}
+
+fn remarks(lang: Lang, out: &mut String, mix: &Mix) {
+    let mut lines = Vec::new();
+    for track in &mix.tracks {
+        for note in &track.remarks {
+            lines.push(format!("  {} : {}", track.name, remark(lang, track, note)));
+        }
+    }
+    lines.extend(warnings(lang, mix).into_iter().map(|line| format!("  {line}")));
     if !lines.is_empty() {
         let _ = writeln!(out, "\n{}", lang.pick("Remarques", "Remarks"));
         for line in lines {
