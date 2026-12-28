@@ -108,6 +108,15 @@ pub fn project_tracks(mix: &Mix, timed: &[(PathBuf, PathBuf)]) -> Vec<dawproject
         .collect()
 }
 
+/// What the mix has on its master, as the project carries it.
+pub fn master_plugin(mix: &Mix) -> Option<dawproject::Plugin> {
+    mix.master.as_ref().map(|device| dawproject::Plugin {
+        id: device.id.to_string(),
+        name: device.name.to_string(),
+        preset: device.preset.clone(),
+    })
+}
+
 fn failed(path: &Path, error: std::io::Error) -> String {
     format!("{} : {error}", path.display())
 }
@@ -141,7 +150,9 @@ pub fn write(
         "Mix proposé par Régie. Le rapport est à côté du projet.",
         "Mix proposed by Régie. The report is beside the project.",
     );
-    dawproject::write(&project, &tracks, bpm, linked, title, comment).map_err(|error| failed(&project, error))?;
+    let master = master_plugin(mix);
+    dawproject::write(&project, &tracks, bpm, linked, title, comment, master.as_ref())
+        .map_err(|error| failed(&project, error))?;
     let mut written = vec![project];
     written.extend(write_beside(mix, folder, bpm, lang, "")?);
     Ok(written)

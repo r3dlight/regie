@@ -10,7 +10,7 @@
 
 use crate::align::{self, Aligned, Grid};
 use crate::cache;
-use crate::chain::{self, Device, Style};
+use crate::chain::{self, Device, Master, Style};
 use crate::dawproject::{Band, HIGH_PASS_Q};
 use crate::filters::{Biquad, Coeffs};
 use crate::loudness::{self, lufs, Measure};
@@ -61,6 +61,8 @@ pub struct Options {
     /// the way the rule allows), and the most a shaky voice is warmed, in decibels.
     pub steady: f64,
     pub warmth: f64,
+    /// What the whole mix goes through at the end, if the plugins are there.
+    pub master: Master,
     /// What the whole mix is given in the lows, the low mids, the mids and the highs, in
     /// decibels, to bring its balance towards a reference: the same band on every track, which
     /// is what one equaliser on the mix would do, and can be undone track by track.
@@ -150,6 +152,7 @@ impl Default for Options {
             key: None,
             steady: 0.0,
             warmth: 0.0,
+            master: Master::Off,
         }
     }
 }
@@ -165,6 +168,7 @@ impl Options {
             tune: 0.5,
             steady: 0.5,
             warmth: 1.5,
+            master: Master::Glue,
             depth: true,
             build_up: true,
             ..Self::default()
@@ -453,6 +457,8 @@ pub struct Mix {
     /// The grid the voices were put on, or would have been had the other tracks sat on it;
     /// `None` if that was not asked.
     pub grid: Option<Grid>,
+    /// What sits on the master, if anything: the tape machine, set.
+    pub master: Option<Device>,
 }
 
 fn amplitude_db(value: f64) -> f64 {
@@ -1897,7 +1903,16 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     for x in lead.iter_mut().chain(rest.iter_mut()).flatten() {
         *x *= factor;
     }
-    let after = summed(&lead, &rest);
+    // The master last: the tape takes the whole mix, and hands it back at the peak asked for.
+    let mut after = Audio {
+        channels: summed(&lead, &rest),
+        rate,
+    };
+    let master = options
+        .plugins
+        .then(|| chain::master(&mut after, options.master, options.peak_db))
+        .flatten();
+    let after = after.channels;
     let is = figures(&tracks, &after, rate, heard(&lead, &rest, &sung, rate));
     drop((lead, rest));
 
@@ -1923,6 +1938,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
         is,
         raw_peak_db,
         grid,
+        master,
     })
 }
 

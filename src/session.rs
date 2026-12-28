@@ -496,8 +496,8 @@ impl Session {
             notes.push_str(&format!("  {} : {}\n", entry.name, entry.standing.text(lang)));
         }
         notes.push_str(lang.pick(
-            "  Master : ses appareils sont gardés, éteints.\n",
-            "  Master: its devices are kept, switched off.\n",
+            "  Master : ses appareils sont gardés, éteints ; la bande de Régie, s'il y en a une, vient après eux.\n",
+            "  Master: its devices are kept, switched off; the tape of Régie, if any, comes after them.\n",
         ));
         notes
     }
@@ -672,6 +672,22 @@ impl Session {
             for device in &mut devices.children {
                 if let Some(enabled) = device.child_mut("Enabled") {
                     enabled.set("value", "false");
+                }
+            }
+        }
+        // And the tape of the new mix goes after them, switched on.
+        if let Some(plugin) = output::master_plugin(mix) {
+            let mut device = String::new();
+            dawproject::plugin_xml(&mut device, &plugin, dawproject::MASTER_PRESET, &mut ids);
+            if let (Ok(device), Some(channel)) = (xml::parse(&device), root.find_mut(&master)) {
+                if channel.child("Devices").is_none() {
+                    if let Ok(devices) = xml::parse("<Devices></Devices>") {
+                        channel.children.insert(0, devices);
+                    }
+                }
+                if let Some(devices) = channel.child_mut("Devices") {
+                    devices.children.push(device);
+                    added.push((dawproject::MASTER_PRESET.to_string(), Added::Bytes(plugin.preset)));
                 }
             }
         }

@@ -236,6 +236,13 @@ pub enum Summary {
         breath_db: f64,
         sibilance_db: f64,
     },
+    /// Bobine, on the master: which of its settings, the level sent to the tape and what
+    /// comes out, in decibels.
+    Taped {
+        master: Master,
+        input_db: f64,
+        output_db: f64,
+    },
     /// Tôle: the plate, how long it lasts and how much of it there is.
     Reverbed { decay_s: f64, predelay_ms: f64, mix: f64 },
     /// Relief.
@@ -290,6 +297,57 @@ pub struct Shake {
 pub const WARM_HZ: f64 = 220.0;
 /// The share of shaky notes from which a voice gets all the warmth it is allowed.
 const FRAGILE: f64 = 0.4;
+
+/// What the whole mix goes through at the end: the tape machine Bobine, on the master.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Master {
+    /// Nothing on the master.
+    #[default]
+    Off,
+    /// A light glue: 15 ips, the soft compressor before the tape.
+    Glue,
+    /// 30 ips on modern tape: the cleanest.
+    Clean,
+    /// The valve limiter before the tape, on its slow position.
+    Valves,
+}
+
+impl Master {
+    pub const ALL: [Master; 4] = [Master::Off, Master::Glue, Master::Clean, Master::Valves];
+
+    /// The preset of Bobine it stands for.
+    fn preset(self) -> Option<usize> {
+        match self {
+            Master::Off => None,
+            Master::Glue => Some(1),
+            Master::Clean => Some(2),
+            Master::Valves => Some(14),
+        }
+    }
+}
+
+/// Puts the mix through Bobine as `master` says, the loud passages at the level the setting is
+/// made for, and brings its peak back to `peak_db`. Done once for a mix and a setting.
+#[cfg(feature = "plugins")]
+pub fn master(audio: &mut Audio, master: Master, peak_db: f64) -> Option<Device> {
+    let preset = master.preset()?;
+    // Enough of the sound to tell one mix from another: a sample every millisecond or so.
+    let print: Vec<u32> = audio
+        .channels
+        .iter()
+        .flat_map(|channel| channel.iter().step_by(61).map(|sample| sample.to_bits()))
+        .collect();
+    let mut id = crate::cache::key(&(print, audio.frames()));
+    step(audio, &mut id, "master", format!("{master:?} {peak_db}"), |audio| {
+        real::tape(audio, master, preset, peak_db)
+    })
+}
+
+/// Without the plugins, the master is left as it is.
+#[cfg(not(feature = "plugins"))]
+pub fn master(_audio: &mut Audio, _master: Master, _peak_db: f64) -> Option<Device> {
+    None
+}
 
 /// Whether the plugins are built in.
 pub const AVAILABLE: bool = cfg!(feature = "plugins");
@@ -464,9 +522,10 @@ pub fn instrument(_audio: &mut Audio, _id: u64, _role: Role) -> Treatment {
 
 #[cfg(feature = "plugins")]
 mod real {
-    use super::{Device, Reading, Recipe, Shake, Squeeze, Summary};
+    use super::{Device, Master, Reading, Recipe, Shake, Squeeze, Summary};
     use crate::loudness::{self, Measure};
     use crate::wav::Audio;
+    use bobine::machine::{Formula, Limiter, Machine, Settings as Taping, Speed};
     use epure::clean::{kind, Cleaner, Settings as Cleaning};
     use relief::compress::{Compressor, Settings as Compression, Style as Law};
     use serde_json::{json, Map, Value};
@@ -803,6 +862,210 @@ mod real {
             },
         };
         (Some(device), Some(shake))
+    }
+
+    /// The stretch of the mix the level of its loud passages is read on, in seconds.
+    const PROBE: f64 = 12.0;
+    /// The tape runs over the mix in pieces of this length, several at once; each starts this
+    /// long before its place, for the compressor and the tape to be where they would be, and
+    /// is joined to the one before over this long. All in seconds.
+    const REEL: f64 = 12.0;
+    const REEL_LEAD: f64 = 4.0;
+    const REEL_JOIN: f64 = 0.03;
+
+    /// The sound through the tape machine, set by `settings`, in step with what went in.
+    fn spooled(channels: &[Vec<f32>], rate: f64, settings: &Taping) -> Vec<Vec<f32>> {
+        let frames = channels.first().map_or(0, Vec::len);
+        let (reel, lead, join) = (
+            ((REEL * rate) as usize).max(1),
+            (REEL_LEAD * rate) as usize,
+            (REEL_JOIN * rate) as usize,
+        );
+        let through = |from: usize, to: usize| -> Vec<Vec<f32>> {
+            let mut machine = Machine::new(rate, channels.len());
+            let latency = machine.latency();
+            let mut piece: Vec<Vec<f32>> = channels.iter().map(|channel| channel[from..to].to_vec()).collect();
+            run(&mut piece, latency, |block| machine.process(settings, block));
+            piece
+        };
+        let starts: Vec<usize> = (0..frames).step_by(reel).collect();
+        if starts.len() < 2 {
+            return through(0, frames);
+        }
+        // Each piece: from a little before its place to a little after its end.
+        let pieces: Vec<(usize, Vec<Vec<f32>>)> = std::thread::scope(|scope| {
+            let threads = std::thread::available_parallelism().map_or(2, |count| count.get());
+            let handles: Vec<_> = starts
+                .chunks(starts.len().div_ceil(threads).max(1))
+                .map(|starts| {
+                    let through = &through;
+                    scope.spawn(move || {
+                        starts
+                            .iter()
+                            .map(|&start| {
+                                let from = start.saturating_sub(lead);
+                                let to = (start + reel + join).min(frames);
+                                let mut piece = through(from, to);
+                                for channel in &mut piece {
+                                    channel.drain(..start - from);
+                                }
+                                (start, piece)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        let mut out = vec![vec![0.0f32; frames]; channels.len()];
+        for (start, piece) in pieces {
+            for (out, piece) in out.iter_mut().zip(&piece) {
+                for (index, sample) in piece.iter().enumerate().take(frames - start) {
+                    // Over the join, the piece before fades out as this one fades in.
+                    let share = if start > 0 && index < join {
+                        index as f32 / join as f32
+                    } else {
+                        1.0
+                    };
+                    let at = start + index;
+                    out[at] = if index >= reel {
+                        // Past its place: only what the next piece will fade out.
+                        *sample
+                    } else {
+                        out[at] * (1.0 - share) + sample * share
+                    };
+                }
+            }
+        }
+        out
+    }
+
+    /// Puts the mix through Bobine on its preset `preset`. The input is set as its "Auto"
+    /// button would: the loud passages of the mix reach the level the preset was made for; the
+    /// gain link takes that off afterwards, and the output puts the peak back at `peak_db`.
+    pub fn tape(audio: &mut Audio, master: Master, number: usize, peak_db: f64) -> Option<Device> {
+        let chosen = bobine::presets::PRESETS.get(number)?;
+        let (rate, channels) = (audio.rate as f64, audio.channels.len());
+        let mut settings = Taping {
+            input_db: 0.0,
+            output_db: 0.0,
+            speed: chosen.speed,
+            formula: chosen.formula,
+            bump: chosen.lows as f64,
+            highs: chosen.highs as f64,
+            flutter: chosen.flutter as f64,
+            hiss: chosen.hiss as f64,
+            mix: chosen.mix as f64,
+            warmth: chosen.warmth as f64,
+            glue: chosen.glue as f64,
+            limiter: chosen.limiter,
+            ..Taping::default()
+        };
+        // How loud the loud passages are, as the machine reads them (1 is 0 VU): read on the
+        // loudest stretch of the mix, which is where they are.
+        let frames = audio.frames();
+        let stretch = ((PROBE * rate) as usize).min(frames);
+        let second = (rate as usize).max(1);
+        let energy: Vec<f64> = (0..frames.div_ceil(second))
+            .map(|index| {
+                let (from, to) = (index * second, ((index + 1) * second).min(frames));
+                audio
+                    .channels
+                    .iter()
+                    .flat_map(|channel| &channel[from..to])
+                    .map(|sample| (*sample as f64).powi(2))
+                    .sum()
+            })
+            .collect();
+        let seconds = (stretch / second).clamp(1, energy.len().max(1));
+        let loudest = (0..energy.len().saturating_sub(seconds) + 1)
+            .max_by(|a, b| {
+                let held = |from: &usize| energy[*from..(*from + seconds).min(energy.len())].iter().sum::<f64>();
+                held(a).total_cmp(&held(b))
+            })
+            .unwrap_or(0)
+            * second;
+        let mut loud = 0.0f32;
+        {
+            let mut machine = Machine::new(rate, channels);
+            let mut heard: Vec<Vec<f32>> = audio
+                .channels
+                .iter()
+                .map(|channel| channel[loudest..(loudest + stretch).min(frames)].to_vec())
+                .collect();
+            run(&mut heard, 0, |block| {
+                machine.process(&settings, block);
+                loud = loud.max(machine.source_level());
+            });
+        }
+        if loud <= 1e-4 {
+            return None;
+        }
+        let half = |db: f64| (db * 2.0).round() / 2.0;
+        let input_db = half((chosen.input_db as f64 - 20.0 * (loud as f64).log10()).clamp(-12.0, 24.0));
+        settings.input_db = input_db;
+        settings.output_db = -input_db;
+        audio.channels = spooled(&audio.channels, rate, &settings);
+        let peak = audio
+            .channels
+            .iter()
+            .flatten()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs())) as f64;
+        let output_db = half(peak_db - 20.0 * peak.max(1e-9).log10()).clamp(-24.0, 12.0);
+        let gain = 10f64.powf(output_db / 20.0) as f32;
+        for sample in audio.channels.iter_mut().flatten() {
+            *sample *= gain;
+        }
+        let text = |value: &str| json!({ "string": value });
+        let values = params(&[
+            ("input", float(input_db)),
+            ("output", float(output_db)),
+            ("link", switch(true)),
+            (
+                "speed",
+                text(match settings.speed {
+                    Speed::Slow => "7.5",
+                    Speed::Medium => "15",
+                    Speed::Fast => "30",
+                }),
+            ),
+            (
+                "formula",
+                text(match settings.formula {
+                    Formula::Modern => "modern",
+                    Formula::Classic => "classic",
+                    Formula::Vintage => "vintage",
+                }),
+            ),
+            ("lows", float(settings.bump)),
+            ("highs", float(settings.highs)),
+            ("flutter", float(settings.flutter)),
+            ("hiss", float(settings.hiss)),
+            ("mix", float(settings.mix)),
+            ("warmth", float(settings.warmth)),
+            ("glue", float(settings.glue)),
+            (
+                "limiter",
+                text(&match settings.limiter {
+                    Limiter::Soft => "soft".to_string(),
+                    Limiter::Valve(position) => format!("valve{}", position + 1),
+                }),
+            ),
+            ("iron", float(settings.iron)),
+        ]);
+        Some(Device {
+            id: "org.r3dlight.bobine",
+            name: "Bobine",
+            preset: preset("org.r3dlight.bobine", values, Map::new(), false),
+            summary: Summary::Taped {
+                master,
+                input_db,
+                output_db,
+            },
+        })
     }
 
     /// How long the plate lasts on a voice: two beats, so that the tail has fallen before the
@@ -1450,6 +1713,50 @@ mod real {
             // A steady note keeps all of the little it has, and a short one is not judged.
             assert_eq!(kept(wobble(&wave(5.5, 5.0), per_second).unwrap()), 1.0);
             assert!(wobble(&wave(5.5, 40.0)[..40], per_second).is_none());
+        }
+
+        #[test]
+        fn the_tape_in_pieces_is_the_tape_in_one_go() {
+            let rate = 48_000.0;
+            let frames = (30.0 * rate) as usize;
+            // A chord that swells and fades, for the compressor to have something to follow.
+            let sound: Vec<f32> = (0..frames)
+                .map(|index| {
+                    let time = index as f32 / rate as f32;
+                    let swell = 0.15 + 0.1 * (time * 0.7).sin();
+                    let turn = std::f32::consts::TAU * time;
+                    swell * ((turn * 220.0).sin() + 0.5 * (turn * 331.0).sin())
+                })
+                .collect();
+            let settings = Taping {
+                flutter: 0.0,
+                hiss: 0.0,
+                glue: 0.45,
+                input_db: 6.0,
+                output_db: -6.0,
+                ..Taping::default()
+            };
+            let channels = vec![sound.clone(), sound];
+            let pieces = spooled(&channels, rate, &settings);
+            let mut machine = Machine::new(rate, 2);
+            let latency = machine.latency();
+            let mut whole = channels.clone();
+            run(&mut whole, latency, |block| machine.process(&settings, block));
+            assert_eq!(pieces[0].len(), frames);
+            // Past the first seconds, where both settle the same way, the two are the same sound:
+            // what differs stays 40 dB under it, joins included.
+            let from = (1.0 * rate) as usize;
+            let level =
+                |values: &[f32]| (values.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / values.len() as f64).sqrt();
+            let apart: Vec<f32> = pieces[0][from..]
+                .iter()
+                .zip(&whole[0][from..])
+                .map(|(a, b)| a - b)
+                .collect();
+            let under = 20.0 * (level(&apart) / level(&whole[0][from..])).log10();
+            assert!(under < -40.0, "the pieces differ from the whole by {under:.1} dB");
+            let worst = apart.iter().fold(0.0f32, |worst, value| worst.max(value.abs()));
+            assert!(worst < 0.01, "a jump of {worst} at a join");
         }
 
         #[test]

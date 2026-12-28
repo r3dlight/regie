@@ -45,6 +45,7 @@ Options
       --tight <%>         part du chemin que les instruments qui s'écartent du clic font vers lui,
                           par un léger étirement (100 par défaut, 0 : aucun)
       --grid 8|16         grille du calage : croches ou doubles croches (16 par défaut)
+      --master <bande>    Bobine sur le master : colle (par défaut), propre, lampes ou aucune
       --voice <style>     traitement des voix : naturel (par défaut), moderne, vintage, intime, parle
       --amount <%>        dose de ce traitement (100 par défaut, de 0 à 150)
       --tune <%>          part du chemin que les notes font vers leur gamme (50 par défaut, 0 : aucun)
@@ -108,6 +109,7 @@ Options
       --tight <%>         share of the way the instruments that drift from the click go back to
                           it, by a slight stretch (100 by default, 0 for none)
       --grid 8|16         grid they are put on: eighth or sixteenth notes (16 by default)
+      --master <tape>     Bobine on the master: glue (the default), clean, valves or none
       --voice <style>     treatment of the vocals: natural (the default), modern, vintage, intimate,
                           spoken
       --amount <%>        how much of that treatment (100 by default, from 0 to 150)
@@ -373,6 +375,22 @@ fn parse(args: &[String]) -> Result<Args, String> {
                         "natural, modern, vintage, intimate or spoken"
                     )
                 ))?;
+            }
+            "--master" => {
+                use regie::chain::Master;
+                let text = value(arg)?;
+                parsed.options.master = match text.to_lowercase().as_str() {
+                    "off" | "non" | "aucune" | "none" => Master::Off,
+                    "colle" | "glue" => Master::Glue,
+                    "propre" | "clean" => Master::Clean,
+                    "lampes" | "valves" => Master::Valves,
+                    _ => {
+                        return Err(format!(
+                            "--master {text} : {}",
+                            lang.pick("colle, propre, lampes ou aucune", "glue, clean, valves or none")
+                        ))
+                    }
+                };
             }
             "--no-plugins" => parsed.options.plugins = false,
             "--no-filters" => parsed.options.filters = false,

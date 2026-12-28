@@ -529,6 +529,18 @@ pub fn device(lang: Lang, device: &Device) -> String {
             lang.pick("sifflantes", "sibilants"),
             lang.plain(*sibilance_db)
         ),
+        Summary::Taped {
+            master,
+            input_db,
+            output_db,
+        } => format!(
+            "Bobine : {}, {} {} dB, {} {} dB",
+            self::master(lang, *master),
+            lang.pick("entrée", "input"),
+            lang.signed(*input_db),
+            lang.pick("sortie", "output"),
+            lang.signed(*output_db)
+        ),
         Summary::Reverbed {
             decay_s,
             predelay_ms,
@@ -638,6 +650,17 @@ pub fn shake(lang: Lang, track: &Track) -> Option<String> {
         ));
     }
     Some(said)
+}
+
+/// What the master is put through, in words.
+pub fn master(lang: Lang, master: crate::chain::Master) -> &'static str {
+    use crate::chain::Master;
+    match master {
+        Master::Off => lang.pick("aucune", "none"),
+        Master::Glue => lang.pick("colle légère", "light glue"),
+        Master::Clean => lang.pick("bande propre", "clean tape"),
+        Master::Valves => lang.pick("lampes", "valves"),
+    }
 }
 
 /// Minutes, seconds and tenths.
@@ -779,6 +802,9 @@ pub fn text(lang: Lang, mix: &Mix, bpm: f64) -> String {
                 let _ = writeln!(out, "    {line}");
             }
         }
+    }
+    if let Some(tape) = &mix.master {
+        let _ = writeln!(out, "\nMaster\n    {}", device(lang, tape));
     }
     let _ = writeln!(out, "\n{}", lang.pick("Le mix, mesuré", "The mix, measured"));
     figures(lang, &mut out, &mix.was, &mix.is);

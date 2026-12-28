@@ -188,6 +188,27 @@ impl Ids {
     }
 }
 
+/// Where the state of the plugin of the master goes in the archive.
+pub const MASTER_PRESET: &str = "plugins/00-master.clap-preset";
+
+/// A plugin, switched on, its state at `preset` in the archive.
+pub fn plugin_xml(x: &mut String, plugin: &Plugin, preset: &str, ids: &mut Ids) {
+    let _ = writeln!(
+        x,
+        r#"          <ClapPlugin deviceID="{}" deviceName="{name}" deviceRole="audioFX" loaded="true" id="{}" name="{name}">"#,
+        escape(&plugin.id),
+        ids.next(),
+        name = escape(&plugin.name)
+    );
+    let _ = writeln!(
+        x,
+        r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
+        ids.next()
+    );
+    let _ = writeln!(x, r#"            <State path="{}"/>"#, escape(preset));
+    let _ = writeln!(x, "          </ClapPlugin>");
+}
+
 /// The plugins and the equaliser of a track, as the `Devices` of its channel; nothing if it has
 /// none. `presets` are the paths of the states of its plugins in the archive.
 pub fn devices_xml(x: &mut String, track: &Track, presets: &[String], ids: &mut Ids) {
@@ -195,20 +216,7 @@ pub fn devices_xml(x: &mut String, track: &Track, presets: &[String], ids: &mut 
         let _ = writeln!(x, "        <Devices>");
     }
     for (plugin, preset) in track.plugins.iter().zip(presets) {
-        let _ = writeln!(
-            x,
-            r#"          <ClapPlugin deviceID="{}" deviceName="{name}" deviceRole="audioFX" loaded="true" id="{}" name="{name}">"#,
-            escape(&plugin.id),
-            ids.next(),
-            name = escape(&plugin.name)
-        );
-        let _ = writeln!(
-            x,
-            r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
-            ids.next()
-        );
-        let _ = writeln!(x, r#"            <State path="{}"/>"#, escape(preset));
-        let _ = writeln!(x, "          </ClapPlugin>");
+        plugin_xml(x, plugin, preset, ids);
     }
     if !track.bands.is_empty() {
         let _ = writeln!(
@@ -354,7 +362,7 @@ pub fn lane_xml(x: &mut String, track: &Track, file: &str, external: bool, volum
 
 /// The `project.xml` of these tracks. With `linked`, the sound stays where it is and the project
 /// points at it; otherwise it is expected in the archive under [`archive_names`].
-pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
+pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool, master: Option<&Plugin>) -> String {
     let mut ids = Ids::new("id");
     let names = archive_names(tracks);
     let presets = preset_names(tracks);
@@ -425,6 +433,11 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
         x,
         r#"      <Channel audioChannels="2" role="master" solo="false" id="{master_channel}">"#
     );
+    if let Some(plugin) = master {
+        let _ = writeln!(x, "        <Devices>");
+        plugin_xml(&mut x, plugin, MASTER_PRESET, &mut ids);
+        let _ = writeln!(x, "        </Devices>");
+    }
     let _ = writeln!(x, r#"        <Mute value="false" id="{}" name="Mute"/>"#, ids.next());
     let _ = writeln!(
         x,
@@ -471,9 +484,21 @@ pub fn metadata_xml(title: &str, comment: &str) -> String {
 }
 
 /// Writes the project file. Unless `linked`, the sound of every track is copied into it as it is.
-pub fn write(path: &Path, tracks: &[Track], bpm: f64, linked: bool, title: &str, comment: &str) -> io::Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn write(
+    path: &Path,
+    tracks: &[Track],
+    bpm: f64,
+    linked: bool,
+    title: &str,
+    comment: &str,
+    master: Option<&Plugin>,
+) -> io::Result<()> {
     let mut zip = Zip::new(BufWriter::new(File::create(path)?));
-    zip.add("project.xml", project_xml(tracks, bpm, linked).as_bytes())?;
+    zip.add("project.xml", project_xml(tracks, bpm, linked, master).as_bytes())?;
+    if let Some(plugin) = master {
+        zip.add(MASTER_PRESET, plugin.preset.as_slice())?;
+    }
     zip.add("metadata.xml", metadata_xml(title, comment).as_bytes())?;
     if !linked {
         for (track, name) in tracks.iter().zip(archive_names(tracks)) {
@@ -519,7 +544,7 @@ mod tests {
 
     #[test]
     fn the_fader_the_pan_and_the_filters_are_written_in_the_units_of_the_format() {
-        let xml = project_xml(&[track("Voix")], 120.0, false);
+        let xml = project_xml(&[track("Voix")], 120.0, false, None);
         // −6 dB is half the level, and half way to the left is a quarter of the way across.
         assert!(xml.contains(r#"unit="linear" value="0.501187""#), "{xml}");
         assert!(xml.contains(r#"unit="normalized" value="0.250000""#));
@@ -531,7 +556,7 @@ mod tests {
 
     #[test]
     fn the_automation_is_in_beats_and_aims_at_the_fader_of_its_track() {
-        let xml = project_xml(&[track("a"), track("b")], 90.0, false);
+        let xml = project_xml(&[track("a"), track("b")], 90.0, false, None);
         // Ten seconds at 90 beats a minute are fifteen beats; +1.5 dB on −6 dB.
         let point = format!(
             r#"<RealPoint time="15.000000" value="{:.6}" interpolation="linear"/>"#,
@@ -558,7 +583,7 @@ mod tests {
 
     #[test]
     fn every_identifier_is_declared_once() {
-        let xml = project_xml(&[track("a"), track("b"), track("c")], 120.0, true);
+        let xml = project_xml(&[track("a"), track("b"), track("c")], 120.0, true, None);
         let mut ids: Vec<&str> = xml
             .split(" id=\"")
             .skip(1)
@@ -575,7 +600,7 @@ mod tests {
         let mut odd = track("a");
         odd.name = "Rock & <Roll> \"live\"".to_string();
         odd.source = PathBuf::from("/stems/R&B <1>.wav");
-        let xml = project_xml(&[odd.clone()], 120.0, true);
+        let xml = project_xml(&[odd.clone()], 120.0, true, None);
         assert!(xml.contains("Rock &amp; &lt;Roll&gt; &quot;live&quot;"));
         assert!(xml.contains(r#"path="/stems/R&amp;B &lt;1&gt;.wav" external="true""#));
         // Two files of the same name in two folders do not land on each other in the archive.
@@ -585,6 +610,19 @@ mod tests {
             archive_names(&[odd, twin]),
             ["audio/R_B _1_.wav", "audio/r_b _1_ (2).wav"]
         );
+    }
+
+    #[test]
+    fn a_plugin_on_the_master_is_written_in_its_channel() {
+        let tape = Plugin {
+            id: "x.tape".into(),
+            name: "Tape".into(),
+            preset: b"clap".to_vec(),
+        };
+        let xml = project_xml(&[track("a")], 120.0, false, Some(&tape));
+        let master = xml.split(r#"role="master""#).nth(1).unwrap();
+        assert!(master.contains(r#"deviceID="x.tape""#) && master.contains(MASTER_PRESET));
+        assert!(!project_xml(&[track("a")], 120.0, false, None).contains("x.tape"));
     }
 
     #[test]
@@ -611,7 +649,7 @@ mod tests {
             name: "Squeeze".to_string(),
             preset: b"clap".to_vec(),
         }];
-        let xml = project_xml(&[track("Basse"), cut], 120.0, false);
+        let xml = project_xml(&[track("Basse"), cut], 120.0, false, None);
         // At 120, a second is two beats: the second piece plays 60 ms late, from where it was cut.
         assert!(xml.contains(r#"<Clip time="2.060000000" duration="58.000000000" contentTimeUnit="beats" playStart="2.000000000" fadeTimeUnit="beats" fadeInTime="0.010000000" fadeOutTime="0.000000000" name="Voix">"#), "{xml}");
         // Each piece is a clip on the arrangement that holds the whole file.
