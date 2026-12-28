@@ -15,6 +15,7 @@ use regie::reference::{self, Gap, Lever, Profile};
 use regie::report::{self, Lang};
 use regie::roles::{self, Reading, Role};
 use regie::session::{self, Held, Session, Standing};
+use regie::wav::Audio;
 use regie::{demo, output, wav};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -42,6 +43,7 @@ const BAD: Color32 = Color32::from_rgb(240, 84, 72);
 const ROLE_WIDTH: f32 = 152.0;
 const PAN_WIDTH: f32 = 88.0;
 const REMOVE_WIDTH: f32 = 26.0;
+const SOLO_WIDTH: f32 = 28.0;
 const TONES_WIDTH: f32 = 150.0;
 const ROW_HEIGHT: f32 = 54.0;
 /// Width of the settings beside the tracks.
@@ -65,9 +67,9 @@ struct Columns {
 
 impl Columns {
     fn for_width(width: f32) -> Self {
-        let free = width - 14.0 - ROLE_WIDTH - PAN_WIDTH - TONES_WIDTH - REMOVE_WIDTH;
+        let free = width - 14.0 - ROLE_WIDTH - PAN_WIDTH - TONES_WIDTH - SOLO_WIDTH - REMOVE_WIDTH;
         if free < 540.0 {
-            let first = (width - 14.0 - ROLE_WIDTH - PAN_WIDTH - REMOVE_WIDTH).max(260.0);
+            let first = (width - 14.0 - ROLE_WIDTH - PAN_WIDTH - SOLO_WIDTH - REMOVE_WIDTH).max(260.0);
             let second = (width - 14.0 - TONES_WIDTH - 8.0).max(240.0);
             let name = (first * 0.55).max(130.0);
             let ride = (second * 0.34).clamp(110.0, 200.0);
@@ -203,7 +205,93 @@ struct App {
     toward_before: [Option<f64>; 4],
     /// The fader moves as they were before a proposal changed them, and the gap it answered.
     ride_taken: Option<(Ride, f64, f64)>,
+    /// What is listened to in place of the mix before and after, the work that prepares it, and
+    /// whether it is what the player holds.
+    hearing: Option<Hearing>,
+    hearing_work: Option<Finished<(Hearing, Result<Heard, String>)>>,
+    hearing_ready: bool,
 }
+
+/// A decision of the mix that can be heard by taking it out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Decision {
+    #[default]
+    Filters,
+    Masking,
+    Pan,
+    BuildUp,
+    Depth,
+    Ride,
+    Takes,
+    Breaths,
+    Tight,
+    Align,
+    Plugins,
+    Plate,
+    Steady,
+    Warmth,
+    Tune,
+    Master,
+}
+
+impl Decision {
+    /// The settings with this one decision left out.
+    fn without(self, options: &Options) -> Options {
+        let mut options = *options;
+        match self {
+            Decision::Filters => options.filters = false,
+            Decision::Masking => options.masking = false,
+            Decision::Pan => options.pan = false,
+            Decision::BuildUp => options.build_up = false,
+            Decision::Depth => options.depth = false,
+            Decision::Ride => options.ride = Ride::None,
+            Decision::Takes => options.takes = false,
+            Decision::Breaths => options.breaths = 0.0,
+            Decision::Tight => options.tight = 0.0,
+            Decision::Align => options.align = 0.0,
+            Decision::Plugins => options.plugins = false,
+            Decision::Plate => options.plate = 0.0,
+            Decision::Steady => options.steady = 0.0,
+            Decision::Warmth => options.warmth = 0.0,
+            Decision::Tune => options.tune = 0.0,
+            Decision::Master => options.master = regie::chain::Master::Off,
+        }
+        options
+    }
+
+    /// What is left out, after "without".
+    fn name(self, lang: Lang) -> &'static str {
+        match self {
+            Decision::Filters => lang.pick("les coupe-bas", "the high-pass filters"),
+            Decision::Masking => lang.pick("la place faite à la voix", "the room made for the vocal"),
+            Decision::Pan => lang.pick("les panoramiques", "the pans"),
+            Decision::BuildUp => lang.pick("les coupes d'accumulation", "the pile-up cuts"),
+            Decision::Depth => lang.pick("la profondeur", "the depth"),
+            Decision::Ride => lang.pick("le suivi du fader", "the fader moves"),
+            Decision::Takes => lang.pick("le nivelage des prises", "the levelling of the takes"),
+            Decision::Breaths => lang.pick("la baisse des respirations", "the dips on the breaths"),
+            Decision::Tight => lang.pick("le calage des instruments", "the timing of the instruments"),
+            Decision::Align => lang.pick("le calage des voix", "the timing of the vocals"),
+            Decision::Plugins => lang.pick("les plugins", "the plugins"),
+            Decision::Plate => lang.pick("la réverbe à plaque", "the plate reverb"),
+            Decision::Steady => lang.pick("la stabilisation du tremblement", "the steadying of the shaking"),
+            Decision::Warmth => lang.pick("la chaleur donnée à la voix", "the warmth given to the voice"),
+            Decision::Tune => lang.pick("la justesse", "the tuning"),
+            Decision::Master => lang.pick("la bande sur le master", "the tape on the master"),
+        }
+    }
+}
+
+/// What is heard in place of the mix before and after: the mix without one decision against
+/// the mix with it, or one track alone as its file is against the same as it enters the mix.
+#[derive(Clone, Debug, PartialEq)]
+enum Hearing {
+    Without(Decision),
+    Solo(PathBuf, String),
+}
+
+/// The two sounds of a [`Hearing`], the second left out when it is the proposed mix itself.
+type Heard = (Arc<Audio>, Option<Arc<Audio>>);
 
 /// What the listener does with a proposal.
 #[derive(Clone, Copy)]
@@ -275,6 +363,9 @@ impl App {
             moving: Vec::new(),
             toward_before: [None; 4],
             ride_taken: None,
+            hearing: None,
+            hearing_work: None,
+            hearing_ready: false,
         };
         // `REGIE_TOWARD` starts with proposals already taken ("0,0,1.5,3"), to work on the window.
         if let Ok(toward) = std::env::var("REGIE_TOWARD") {
@@ -295,7 +386,55 @@ impl App {
     }
 
     /// Forgets the project that was open, and the stems laid flat for it.
+    /// Asks to hear `what` in place of the mix before and after; asked again, goes back to them.
+    fn hear(&mut self, ctx: &egui::Context, what: Hearing) {
+        if self.hearing.as_ref() == Some(&what) {
+            return self.unhear();
+        }
+        self.unhear();
+        self.hearing = Some(what);
+        self.prepare_hearing(ctx);
+    }
+
+    /// Back to the mix before and after.
+    fn unhear(&mut self) {
+        self.hearing = None;
+        self.hearing_work = None;
+        self.hearing_ready = false;
+        self.player.compare(None);
+    }
+
+    /// Works out, away from the window, the two sounds of what is asked to be heard. With a mix
+    /// still on its way, this waits for it.
+    fn prepare_hearing(&mut self, ctx: &egui::Context) {
+        let (Some(what), Some(mix)) = (self.hearing.clone(), self.mix.clone()) else {
+            return;
+        };
+        if !self.fresh() {
+            return;
+        }
+        let (sender, receiver) = channel();
+        let options = Options {
+            bpm: self.mixed_bpm,
+            ..self.options
+        };
+        let (sources, lang, ctx) = (self.sources.clone(), self.lang, ctx.clone());
+        std::thread::spawn(move || {
+            let heard: Result<Heard, mix::MixError> = match &what {
+                Hearing::Without(decision) => mix::mix(&sources, &decision.without(&options))
+                    .map(|other| (Arc::new(mix::matched(&other, &mix)), None)),
+                Hearing::Solo(path, _) => {
+                    mix::solo(&mix, path).map(|(raw, treated)| (Arc::new(raw), Some(Arc::new(treated))))
+                }
+            };
+            let _ = sender.send((what, heard.map_err(|error| report::mix_error(lang, &error))));
+            ctx.request_repaint();
+        });
+        self.hearing_work = Some(receiver);
+    }
+
     fn close(&mut self) {
+        self.unhear();
         self.opening = None;
         if let Some(project) = self.project.take() {
             let _ = std::fs::remove_dir_all(&project.stems);
@@ -537,12 +676,50 @@ impl App {
                             self.applied = self.mix.as_ref().map(|_| Instant::now());
                             self.player.load(Some(mix.clone()));
                             self.mix = Some(mix);
+                            // `REGIE_HEAR` starts on a hearing, to work on the window: a decision
+                            // ("plate", "master", "tune") or "solo:" and the name of a track.
+                            if let Some(asked) = std::env::var("REGIE_HEAR").ok().filter(|_| self.applied.is_none()) {
+                                self.hearing = match asked.as_str() {
+                                    "plate" => Some(Hearing::Without(Decision::Plate)),
+                                    "master" => Some(Hearing::Without(Decision::Master)),
+                                    "tune" => Some(Hearing::Without(Decision::Tune)),
+                                    other => other.strip_prefix("solo:").and_then(|name| {
+                                        self.sources
+                                            .iter()
+                                            .find(|source| source.name == name)
+                                            .map(|source| Hearing::Solo(source.path.clone(), source.name.clone()))
+                                    }),
+                                };
+                            }
+                            // What was listened to is made again from the new mix.
+                            self.prepare_hearing(ctx);
                         }
                         Err(error) => {
+                            self.unhear();
                             self.error = Some(report::mix_error(self.lang, &error));
                             self.mix = None;
                             self.player.load(None);
                         }
+                    }
+                }
+            }
+        }
+        if let Some((what, heard)) = self.hearing_work.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
+            self.hearing_work = None;
+            if self.hearing.as_ref() == Some(&what) {
+                match heard {
+                    Ok(heard) => {
+                        // The first time, straight to what was asked for: the mix without the
+                        // decision, or the track as it enters the mix.
+                        if !self.hearing_ready {
+                            self.player.set_after(matches!(what, Hearing::Solo(..)));
+                        }
+                        self.player.compare(Some(heard));
+                        self.hearing_ready = true;
+                    }
+                    Err(error) => {
+                        self.unhear();
+                        self.error = Some(error);
                     }
                 }
             }
@@ -1642,6 +1819,73 @@ fn tabs<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str, Optio
     clicked
 }
 
+/// Says which decision the next setting stands for, for it to offer to be heard without.
+fn hears(ui: &Ui, decision: Decision) {
+    ui.data_mut(|data| data.insert_temp(egui::Id::new("hear-next"), decision));
+}
+
+/// A pair of headphones.
+fn headphones(painter: &egui::Painter, centre: Pos2, ink: Color32) {
+    let band: Vec<Pos2> = (0..=12)
+        .map(|step| {
+            let angle = std::f32::consts::PI * (1.0 + step as f32 / 12.0);
+            centre + vec2(6.0 * angle.cos(), 1.0 + 6.5 * angle.sin())
+        })
+        .collect();
+    painter.add(Shape::line(band, Stroke::new(1.5_f32, ink)));
+    for side in [-1.0, 1.0] {
+        let cup = Rect::from_center_size(centre + vec2(side * 6.0, 3.5), vec2(3.6, 6.5));
+        painter.rect_filled(cup, 1.5, ink);
+    }
+}
+
+/// The button, after the name of a setting, that plays the mix without it; nothing if the
+/// setting did not say which decision it stands for, or if it does nothing as it is set.
+fn ear(ui: &mut Ui, lang: Lang, does: bool) {
+    let Some(decision) = ui.data_mut(|data| data.remove_temp::<Decision>(egui::Id::new("hear-next"))) else {
+        return;
+    };
+    if !does || !ui.is_enabled() {
+        return;
+    }
+    let heard = ui
+        .data(|data| data.get_temp::<Option<Decision>>(egui::Id::new("hear-now")))
+        .flatten();
+    let on = heard == Some(decision);
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if on {
+        ui.painter().rect_filled(rect, 6.0, ACCENT);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 6.0, BUTTON);
+    }
+    let ink = if on {
+        ACCENT_INK
+    } else if response.hovered() {
+        TEXT
+    } else {
+        mixed(CARD, TEXT_DIM, 0.75)
+    };
+    headphones(ui.painter(), rect.center(), ink);
+    let said = if on {
+        lang.pick("Revenir au mix avant / après.", "Back to the mix before / after.")
+            .to_string()
+    } else {
+        format!(
+            "{} {}{}",
+            lang.pick("Écouter le mix sans", "Hear the mix without"),
+            decision.name(lang),
+            lang.pick(
+                ", au même volume : « Sans » et « Avec » remplacent « Avant » et « Après ».",
+                ", at the same loudness: \"Without\" and \"With\" take the place of \"Before\" and \"After\"."
+            )
+        )
+    };
+    if response.on_hover_text(said).clicked() {
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("hear-asked"), decision));
+    }
+}
+
 /// A switch, on or off.
 fn switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
@@ -1667,6 +1911,7 @@ fn toggle(ui: &mut Ui, lang: Lang, on: &mut bool, text: &str, help: &Help) -> bo
         let ink = if *on { TEXT } else { TEXT_DIM };
         let label = ui.add(egui::Label::new(RichText::new(text).size(14.0).color(ink)).sense(Sense::click()));
         let label = explain(label, lang, text, help);
+        ear(ui, lang, *on);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed |= explain(switch(ui, on), lang, text, help).changed();
         });
@@ -1684,6 +1929,7 @@ fn row(ui: &mut Ui, lang: Lang, text: &str, help: &Help, control: impl FnOnce(&m
         ui.set_min_height(30.0);
         let label = ui.add(egui::Label::new(RichText::new(text).size(14.0)).sense(Sense::hover()));
         explain(label, lang, text, help);
+        ear(ui, lang, true);
         ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
 }
@@ -1706,6 +1952,7 @@ fn slide(
         ui.horizontal(|ui| {
             let label = ui.add(egui::Label::new(RichText::new(text).size(14.0)).sense(Sense::hover()));
             explain(label, lang, text, help);
+            ear(ui, lang, *value > least);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(shown(*value)).font(FontId::monospace(12.5)).color(ACCENT));
             });
@@ -2423,6 +2670,7 @@ impl App {
         let playhead = mix.as_ref().map(|mix| self.player.position() / mix.rate as f64);
         let (mut new_role, mut removed) = (None, None);
         let mut new_pan = None;
+        let mut new_solo = None;
         let lang = self.lang;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -2643,6 +2891,37 @@ impl App {
                             done(ui);
                         }
 
+                        // The track alone, as its file is and as it enters the mix.
+                        let (cell, alone) = ui.allocate_exact_size(vec2(SOLO_WIDTH, ROW_HEIGHT), Sense::click());
+                        if audible.is_some() {
+                            let on = matches!(&self.hearing, Some(Hearing::Solo(path, _)) if *path == source.path);
+                            let alone = alone.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let spot = Rect::from_center_size(cell.center(), vec2(24.0, 22.0));
+                            if on {
+                                ui.painter().rect_filled(spot, 6.0, tint);
+                            } else if alone.hovered() {
+                                ui.painter().rect_filled(spot, 6.0, BUTTON);
+                            }
+                            let ink = if on {
+                                ACCENT_INK
+                            } else if alone.hovered() {
+                                TEXT
+                            } else {
+                                mixed(CARD, TEXT_DIM, if hovered { 1.0 } else { 0.6 })
+                            };
+                            headphones(ui.painter(), cell.center(), ink);
+                            let said = if on {
+                                lang.pick("Revenir au mix avant / après.", "Back to the mix before / after.")
+                            } else {
+                                lang.pick(
+                                    "Écouter cette piste seule : « Brute », telle qu'est son fichier, et « Traitée », telle qu'elle entre dans le mix, au même volume.",
+                                    "Hear this track alone: \"Raw\", as its file is, and \"Treated\", as it enters the mix, at the same loudness.",
+                                )
+                            };
+                            if alone.on_hover_text(said).clicked() {
+                                new_solo = Some((source.path.clone(), source.name.clone()));
+                            }
+                        }
                         let (cell, response) = ui.allocate_exact_size(vec2(REMOVE_WIDTH, ROW_HEIGHT), Sense::click());
                         if hovered {
                             let ink = if response.hovered() { BAD } else { TEXT_DIM };
@@ -2681,7 +2960,11 @@ impl App {
             self.sources[index].near = false;
             self.changed(ui.ctx());
         }
+        if let Some((path, name)) = new_solo {
+            self.hear(ui.ctx(), Hearing::Solo(path, name));
+        }
         if let Some(index) = removed {
+            self.unhear();
             self.sources.remove(index);
             self.changed(ui.ctx());
         }
@@ -2692,6 +2975,11 @@ impl App {
         let lang = self.lang;
         let mut changed = false;
         let percent = |value: f64| format!("{:.0} %", value * 100.0);
+        let heard = match &self.hearing {
+            Some(Hearing::Without(decision)) => Some(*decision),
+            _ => None,
+        };
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("hear-now"), heard));
         // Each group folds under its title, to keep in sight only what is being worked on.
         let number = std::cell::Cell::new(0);
         let group = |ui: &mut Ui, title: &str, content: &mut dyn FnMut(&mut Ui)| {
@@ -2733,6 +3021,7 @@ impl App {
         };
 
         group(ui, lang.pick("Équilibre", "Balance"), &mut |ui| {
+            hears(ui, Decision::Filters);
             changed |= toggle(
                 ui,
                 lang,
@@ -2750,6 +3039,7 @@ impl App {
                     ),
                 ),
             );
+            hears(ui, Decision::Masking);
             changed |= toggle(
                 ui,
                 lang,
@@ -2767,6 +3057,7 @@ impl App {
                     ),
                 ),
             );
+            hears(ui, Decision::Pan);
             changed |= toggle(
                 ui,
                 lang,
@@ -2784,6 +3075,7 @@ impl App {
                     ),
                 ),
             );
+            hears(ui, Decision::BuildUp);
             changed |= toggle(
                 ui,
                 lang,
@@ -2801,6 +3093,7 @@ impl App {
                     ),
                 ),
             );
+            hears(ui, Decision::Depth);
             changed |= toggle(
                 ui,
                 lang,
@@ -2854,8 +3147,13 @@ impl App {
                     "Does what is done by hand on a desk: keeping the vocal above its backing, from the quiet verse to the busy chorus, without squashing the sound as a compressor does.",
                 ),
             );
-            let label = ui.add(egui::Label::new(RichText::new(name).size(14.0)).sense(Sense::hover()));
-            explain(label, lang, name, &help);
+            let rides = self.options.ride != Ride::None;
+            ui.horizontal(|ui| {
+                let label = ui.add(egui::Label::new(RichText::new(name).size(14.0)).sense(Sense::hover()));
+                explain(label, lang, name, &help);
+                hears(ui, Decision::Ride);
+                ear(ui, lang, rides);
+            });
             let choices = [
                 (Ride::None, lang.pick("Aucun", "None")),
                 (Ride::Lead, lang.pick("Voix seule", "Vocal only")),
@@ -2866,6 +3164,7 @@ impl App {
                 changed = true;
             }
             ui.add_space(2.0);
+            hears(ui, Decision::Takes);
             changed |= toggle(
                 ui,
                 lang,
@@ -2908,6 +3207,7 @@ impl App {
         });
 
         group(ui, lang.pick("Respirations", "Breaths"), &mut |ui| {
+            hears(ui, Decision::Breaths);
             changed |= slide(
                 ui,
                 lang,
@@ -2959,6 +3259,7 @@ impl App {
             if settled && (self.options.align > 0.0 || self.options.tight > 0.0) && self.bpm != self.mixed_bpm {
                 changed = true;
             }
+            hears(ui, Decision::Tight);
             changed |= slide(
                 ui,
                 lang,
@@ -2979,6 +3280,7 @@ impl App {
                 0.05,
                 percent,
             );
+            hears(ui, Decision::Align);
             changed |= slide(
                 ui,
                 lang,
@@ -3020,7 +3322,8 @@ impl App {
 
         group(ui, lang.pick("Voix et plugins", "Vocals and plugins"), &mut |ui| {
             ui.add_enabled_ui(regie::chain::AVAILABLE, |ui| {
-                changed |= toggle(
+                hears(ui, Decision::Plugins);
+            changed |= toggle(
                     ui,
                     lang,
                     &mut self.options.plugins,
@@ -3087,6 +3390,7 @@ impl App {
                 0.05,
                 percent,
             );
+            hears(ui, Decision::Plate);
             changed |= slide(
                 ui,
                 lang,
@@ -3107,6 +3411,7 @@ impl App {
                 0.01,
                 percent,
             );
+            hears(ui, Decision::Steady);
             changed |= slide(
                 ui,
                 lang,
@@ -3127,6 +3432,7 @@ impl App {
                 0.05,
                 percent,
             );
+            hears(ui, Decision::Warmth);
             changed |= slide(
                 ui,
                 lang,
@@ -3147,6 +3453,7 @@ impl App {
                 0.5,
                 |value| format!("+{} dB", lang.plain(value)),
             );
+            hears(ui, Decision::Tune);
             changed |= slide(
                 ui,
                 lang,
@@ -3220,8 +3527,50 @@ impl App {
                 changed = true;
             }
         });
+
+        group(ui, "Master", &mut |ui| {
+            use regie::chain::Master;
+            ui.add_enabled_ui(regie::chain::AVAILABLE && self.options.plugins, |ui| {
+                let help = Help::new(
+                    lang,
+                    (
+                        "Le mix entier passe par Bobine, votre machine à bande. Colle légère : 15 pouces par seconde et le compresseur doux. Bande propre : 30 pouces par seconde, la plus neutre. Lampes : le limiteur à lampes avant la bande. L'entrée est réglée sur le niveau du mix, la sortie ramène la crête où vous l'avez demandée.",
+                        "The whole mix goes through Bobine, your tape machine. Light glue: 15 inches per second and the soft compressor. Clean tape: 30 inches per second, the most neutral. Valves: the valve limiter before the tape. The input is set to the level of the mix, the output brings the peak back where you asked for it.",
+                    ),
+                    (
+                        "La bande soude les pistes entre elles et arrondit les pointes : le mix sonne plus fort à crête égale. C'est un choix de couleur, à juger à l'oreille : les écouteurs à côté du nom font entendre le mix sans elle, au même volume. Bobine est posée, réglée, sur le master du projet.",
+                        "The tape welds the tracks together and rounds the peaks off: the mix sounds louder at the same peak. It is a choice of colour, to be judged by ear: the headphones beside the name play the mix without it, at the same loudness. Bobine is put, set, on the master of the project.",
+                    ),
+                );
+                if self.options.master != Master::Off {
+                    hears(ui, Decision::Master);
+                }
+                row(ui, lang, lang.pick("Bande (Bobine)", "Tape (Bobine)"), &help, |ui| {
+                    let mut chosen = self.options.master;
+                    egui::ComboBox::from_id_salt("master")
+                        .selected_text(plain(report::master(lang, chosen).to_string()))
+                        .width(118.0)
+                        .show_ui(ui, |ui| {
+                            for master in Master::ALL {
+                                ui.selectable_value(&mut chosen, master, report::master(lang, master));
+                            }
+                        });
+                    if chosen != self.options.master {
+                        self.options.master = chosen;
+                        changed = true;
+                    }
+                });
+            });
+            if let Some(tape) = self.mix.as_ref().and_then(|mix| mix.master.as_ref()) {
+                let said = plain(report::device(lang, tape));
+                ui.add(egui::Label::new(dim(said.trim_start_matches("Bobine : ").to_string()).size(12.0)).wrap());
+            }
+        });
         if changed {
             self.changed(ui.ctx());
+        }
+        if let Some(decision) = ui.data_mut(|data| data.remove_temp::<Decision>(egui::Id::new("hear-asked"))) {
+            self.hear(ui.ctx(), Hearing::Without(decision));
         }
     }
 
@@ -3506,7 +3855,15 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            let choices = [(false, self.t("Avant", "Before")), (true, self.t("Après", "After"))];
+            let choices = match &self.hearing {
+                Some(Hearing::Without(_)) if self.hearing_ready => {
+                    [(false, self.t("Sans", "Without")), (true, self.t("Avec", "With"))]
+                }
+                Some(Hearing::Solo(..)) if self.hearing_ready => {
+                    [(false, self.t("Brute", "Raw")), (true, self.t("Traitée", "Treated"))]
+                }
+                _ => [(false, self.t("Avant", "Before")), (true, self.t("Après", "After"))],
+            };
             if let Some(after) = segmented(ui, self.player.after(), &choices) {
                 self.player.set_after(after);
             }
@@ -3555,7 +3912,52 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
-            self.heard(ui);
+            match self.hearing.clone() {
+                Some(what) => {
+                    let said = match &what {
+                        Hearing::Without(decision) => format!(
+                            "{} {}",
+                            self.t("Vous écoutez le mix sans", "You hear the mix without"),
+                            decision.name(self.lang)
+                        ),
+                        Hearing::Solo(_, name) => format!(
+                            "{} {name}",
+                            self.t("Vous écoutez seule la piste", "You hear alone the track")
+                        ),
+                    };
+                    let waiting = !self.hearing_ready || self.hearing_work.is_some() || !self.fresh();
+                    let mut back = false;
+                    egui::Frame::new()
+                        .fill(mixed(FACE, ACCENT, 0.22))
+                        .stroke(Stroke::new(1.0_f32, mixed(FACE, ACCENT, 0.6)))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(9, 3))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            if waiting {
+                                ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
+                            } else {
+                                let (icon, _) = ui.allocate_exact_size(vec2(18.0, 16.0), Sense::hover());
+                                headphones(ui.painter(), icon.center(), ACCENT);
+                            }
+                            let said = if self.hearing_ready {
+                                said
+                            } else {
+                                format!("{} : {}", self.t("En préparation", "Getting ready"), said)
+                            };
+                            ui.label(RichText::new(said).size(12.5).color(TEXT));
+                            ui.spacing_mut().button_padding = vec2(8.0, 1.0);
+                            back = ui
+                                .button(RichText::new(self.t("Revenir au mix", "Back to the mix")).size(12.0))
+                                .on_hover_text(self.t("Échap", "Esc"))
+                                .clicked();
+                        });
+                    if back {
+                        self.unhear();
+                    }
+                }
+                None => self.heard(ui),
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 match &self.written {
@@ -3619,6 +4021,9 @@ impl eframe::App for App {
         if ctx.memory(|memory| memory.focused().is_none()) && self.mix.is_some() {
             if ctx.input(|input| input.key_pressed(egui::Key::Space)) {
                 self.player.set_playing(!self.player.playing());
+            }
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && self.hearing.is_some() {
+                self.unhear();
             }
             if ctx.input(|input| input.key_pressed(egui::Key::Tab)) {
                 self.player.set_after(!self.player.after());

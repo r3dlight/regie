@@ -3,12 +3,16 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use regie::mix::Mix;
+use regie::wav::Audio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What the window and the sound card share.
 struct Shared {
     mix: Mutex<Option<Arc<Mix>>>,
+    /// What is heard in place of the stems as they were, and of the proposed mix if the second
+    /// is there: a mix without one decision, or a track alone.
+    other: Mutex<Option<(Arc<Audio>, Option<Arc<Audio>>)>>,
     /// Where the playback is, in frames of the mix, as the bits of an `f64`.
     position: AtomicU64,
     playing: AtomicBool,
@@ -46,8 +50,18 @@ fn stream<T: SizedSample + FromSample<f32>>(
             let Some(mix) = guard.as_ref().filter(|_| shared.playing.load(Ordering::Relaxed)) else {
                 return silence(data);
             };
+            let Ok(other) = shared.other.try_lock() else {
+                return silence(data);
+            };
+            let (first, second) = match other.as_ref() {
+                Some((first, second)) => (
+                    &first.channels,
+                    second.as_ref().map_or(&mix.after.channels, |audio| &audio.channels),
+                ),
+                None => (&mix.before.channels, &mix.after.channels),
+            };
             let step = mix.rate as f64 / device_rate;
-            let frames = mix.after.frames();
+            let frames = first[0].len().min(second[0].len());
             let mut position = f64::from_bits(shared.position.load(Ordering::Relaxed));
             let target = if shared.after.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
             for frame in data.chunks_mut(channels) {
@@ -66,7 +80,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
                         let channel = &channels[side.min(channels.len() - 1)];
                         channel[at] + (channel[at + 1] - channel[at]) * between
                     };
-                    *value = read(&mix.after.channels) * blend + read(&mix.before.channels) * (1.0 - blend);
+                    *value = read(second) * blend + read(first) * (1.0 - blend);
                 }
                 match frame.len() {
                     1 => frame[0] = T::from_sample((sides[0] + sides[1]) * 0.5),
@@ -91,6 +105,7 @@ impl Player {
     pub fn new() -> Self {
         let shared = Arc::new(Shared {
             mix: Mutex::new(None),
+            other: Mutex::new(None),
             position: AtomicU64::new(0f64.to_bits()),
             playing: AtomicBool::new(false),
             after: AtomicBool::new(true),
@@ -130,6 +145,14 @@ impl Player {
         if f64::from_bits(self.shared.position.load(Ordering::Relaxed)) >= frames as f64 {
             self.shared.position.store(0f64.to_bits(), Ordering::Relaxed);
             self.shared.playing.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Puts `first` in place of the stems as they were and, if given, `second` in place of the
+    /// proposed mix; `None` goes back to those two.
+    pub fn compare(&self, other: Option<(Arc<Audio>, Option<Arc<Audio>>)>) {
+        if let Ok(mut held) = self.shared.other.lock() {
+            *held = other;
         }
     }
 

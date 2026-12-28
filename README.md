@@ -180,6 +180,39 @@ in groups that fold at a click on their title (the whole panel hides too), and e
 after** at the same loudness (Space plays, Tab switches, a click on the view of the song or ← → moves the playback, Home goes back to the start; a sign says whether what you hear already follows the settings shown), and write the project.
 The window is in French or in English, and "Trial song" loads the synthetic song to try it on.
 
+## Hearing each decision
+
+Judging a mix as a whole does not tell what pleases or not. In the window:
+
+- the **headphones beside a setting** play the mix **without** that one decision (the plate, the
+  tuning, the fader moves, the tape on the master…), at the same loudness: at the bottom,
+  "Without" and "With" take the place of "Before" and "After", and Tab switches between them at
+  the same place in the song;
+- the **headphones at the end of a track** play it alone: "Raw", as its file is, and "Treated",
+  as it enters the mix (plugins, filters, fader, pan), at the same loudness;
+- a banner says what is heard; "Back to the mix" or Esc gives "Before / After" back. If a
+  setting changes meanwhile, what is heard is made again from the new mix.
+
+Each step of the treatment of a track (timing, tuning, cleaning, compression, plate) and the tape
+on the master are kept in memory: changing a setting only redoes what depends on it. On a project
+of two four-minute tracks, the first mix takes some twenty seconds, a mix "without the plate" six.
+
+## The master: Bobine
+
+The whole mix goes through Bobine, the tape machine, put and set on the master of the project
+(`--master glue|clean|valves|none`, "glue" by default):
+
+- **light glue**: 15 inches per second and the soft compressor before the tape;
+- **clean tape**: 30 inches per second on modern tape, the most neutral;
+- **valves**: the valve limiter before the tape, on its slow position.
+
+The input is set as the "Auto" button of the plugin would, to the loud passages of the mix; the
+output brings the peak back where it was asked. The tape rounds the peaks off: at the same peak
+the mix sounds clearly louder (7 dB more on a very dynamic guitar and vocal with "glue", 5 with
+"valves", 3 with "clean"). It is a colour, to be judged by ear with the headphones of the
+setting. In a Bitwig project opened again, the devices that sat on the master stay switched off,
+and Bobine comes after them.
+
 ## Vocals in time
 
 With a tempo given (`--bpm`, or the field at the bottom of the window), the vocals are **cut at

@@ -1668,6 +1668,60 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
     Ok(track)
 }
 
+/// One track of the mix alone, as long as the mix: as its file is, and as it enters the mix
+/// (plugins, filters, fader and its moves, pan). The first is brought to the loudness of the
+/// second, so that what is compared is the sound and not the level.
+pub fn solo(mix: &Mix, path: &Path) -> Result<(Audio, Audio), MixError> {
+    let track = mix
+        .tracks
+        .iter()
+        .find(|track| track.path == path)
+        .ok_or(MixError::NoTracks)?;
+    let frames = mix.after.frames();
+    let mut treated = rendered(track, &*track.sound()?);
+    let mut raw = as_heard(&load(&track.path)?, &[]);
+    for channel in treated.iter_mut().chain(raw.iter_mut()) {
+        channel.resize(frames, 0.0);
+    }
+    let loud = |channels: &[Vec<f32>]| {
+        loudness::integrated(
+            &loudness::weighted_power(channels, mix.rate, Measure::TRACK),
+            Measure::TRACK,
+        )
+    };
+    if let (Some(wanted), Some(held)) = (loud(&treated), loud(&raw)) {
+        let factor = 10f64.powf((wanted - held) / 20.0).min(0.99 / peak_of(&raw).max(1e-9)) as f32;
+        for sample in raw.iter_mut().flatten() {
+            *sample *= factor;
+        }
+    }
+    let rate = mix.rate;
+    Ok((
+        Audio { channels: raw, rate },
+        Audio {
+            channels: treated,
+            rate,
+        },
+    ))
+}
+
+/// The proposed mix of `other` at the loudness of the proposed mix of `mix`: one to hold against
+/// the other by ear.
+pub fn matched(other: &Mix, mix: &Mix) -> Audio {
+    let mut audio = other.after.clone();
+    let factor = 10f64
+        .powf((mix.is.loudness - other.is.loudness) / 20.0)
+        .min(0.99 / peak_of(&audio.channels).max(1e-9)) as f32;
+    for sample in audio.channels.iter_mut().flatten() {
+        *sample *= factor;
+    }
+    let frames = mix.after.frames();
+    for channel in &mut audio.channels {
+        channel.resize(frames, 0.0);
+    }
+    audio
+}
+
 /// Reads the stems and proposes a mix of them.
 pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     if sources.is_empty() {
@@ -2401,6 +2455,53 @@ mod tests {
     }
 
     #[test]
+    fn a_track_alone_is_heard_as_its_file_and_as_it_enters_the_mix_at_one_loudness() {
+        let folder = Folder::new("alone");
+        let sources = folder.song(12.0);
+        let options = Options {
+            bpm: demo::BPM,
+            ..Options::assisted()
+        };
+        let whole = mix(&sources, &options).unwrap();
+        let voice = by_name(&whole, "08 Voix").path.clone();
+        let (raw, treated) = solo(&whole, &voice).unwrap();
+        assert_eq!(raw.frames(), whole.after.frames());
+        assert_eq!(treated.frames(), whole.after.frames());
+        let loud = |audio: &Audio| {
+            loudness::integrated(
+                &loudness::weighted_power(&audio.channels, audio.rate, Measure::TRACK),
+                Measure::TRACK,
+            )
+            .unwrap()
+        };
+        assert!(
+            (loud(&raw) - loud(&treated)).abs() < 0.2,
+            "{} {}",
+            loud(&raw),
+            loud(&treated)
+        );
+        assert!(peak_of(&raw.channels) < 1.0);
+        // And the mix without a decision comes at the loudness of the mix with it.
+        let dry = mix(
+            &sources,
+            &Options {
+                ride: Ride::None,
+                ..options
+            },
+        )
+        .unwrap();
+        let held = matched(&dry, &whole);
+        assert_eq!(held.frames(), whole.after.frames());
+        assert!(
+            (loud(&held) - loud(&whole.after)).abs() < 0.3,
+            "{} {}",
+            loud(&held),
+            loud(&whole.after)
+        );
+        assert!(solo(&whole, Path::new("/nowhere.wav")).is_err());
+    }
+
+    #[test]
     fn a_mix_made_again_from_what_was_kept_is_the_same_mix() {
         let folder = Folder::new("kept");
         let sources = folder.song(16.0);
@@ -2410,14 +2511,7 @@ mod tests {
         };
         let first = mix(&sources, &options).unwrap();
         // Another plate in between: only the last step of the voices is made again.
-        let wetter = mix(
-            &sources,
-            &Options {
-                plate: 0.3,
-                ..options.clone()
-            },
-        )
-        .unwrap();
+        let wetter = mix(&sources, &Options { plate: 0.3, ..options }).unwrap();
         let again = mix(&sources, &options).unwrap();
         assert_eq!(first.after, again.after);
         assert_eq!(first.tracks.len(), again.tracks.len());

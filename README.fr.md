@@ -193,6 +193,41 @@ avant et après** au même volume (Espace lance, Tab bascule, un clic sur la vue
 projet. La fenêtre est en français ou en anglais, et « Morceau d'essai » charge le morceau
 synthétique pour l'essayer.
 
+## Entendre chaque décision
+
+Juger un mix en bloc ne dit pas ce qui plaît ou déplaît. Dans la fenêtre :
+
+- les **écouteurs à côté d'un réglage** font entendre le mix **sans** cette seule décision
+  (la plaque, la justesse, le suivi du fader, la bande du master…), au même volume : en bas,
+  « Sans » et « Avec » prennent la place de « Avant » et « Après », et Tab bascule de l'un à
+  l'autre au même endroit du morceau ;
+- les **écouteurs au bout d'une piste** la font entendre seule : « Brute », telle qu'est son
+  fichier, et « Traitée », telle qu'elle entre dans le mix (plugins, filtres, fader,
+  panoramique), au même volume ;
+- un bandeau dit ce qui est écouté ; « Revenir au mix » ou Échap rend « Avant / Après ». Si un
+  réglage change entre-temps, l'écoute est refaite sur le nouveau mix.
+
+Chaque étape du traitement d'une piste (calage, justesse, nettoyage, compression, plaque) et la
+bande du master sont gardées en mémoire : changer un réglage ne refait que ce qui en dépend. Sur
+un projet de deux pistes de quatre minutes, le premier mix prend une vingtaine de secondes, un
+mix « sans la plaque » six.
+
+## Le master : Bobine
+
+Le mix entier passe par Bobine, la machine à bande, posée et réglée sur le master du projet
+(`--master colle|propre|lampes|aucune`, « colle » par défaut) :
+
+- **colle légère** : 15 pouces par seconde et le compresseur doux avant la bande ;
+- **bande propre** : 30 pouces par seconde sur bande moderne, la plus neutre ;
+- **lampes** : le limiteur à lampes avant la bande, sur sa position lente.
+
+L'entrée est réglée comme le ferait le bouton « Auto » du plugin, sur les passages forts du mix ;
+la sortie ramène la crête où elle a été demandée. La bande arrondit les pointes : à crête égale
+le mix sonne nettement plus fort (7 dB de plus sur un guitare-voix très dynamique avec « colle »,
+5 avec « lampes », 3 avec « propre »). C'est une couleur, à juger à l'oreille avec les écouteurs
+du réglage. Dans un projet Bitwig rouvert, les appareils qui étaient sur le master restent
+éteints, et Bobine vient après eux.
+
 ## Les voix calées
 
 Avec un tempo donné (`--bpm`, ou le champ en bas de la fenêtre), les voix sont **coupées à leurs
