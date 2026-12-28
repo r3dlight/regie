@@ -1321,8 +1321,8 @@ impl App {
                 0.0,
                 lang.pick("Calage des voix", "Vocal timing"),
                 lang.pick(
-                    "Les voix sont coupées aux silences et chaque morceau glisse vers la ligne la plus proche de la grille, de cette part du chemin. La grille est lue sur les autres pistes au tempo donné en bas ; si elles ne s'y tiennent pas, rien n'est déplacé.",
-                    "The vocals are cut at the silences and each piece slides towards the nearest line of the grid, this share of the way. The grid is read from the other tracks at the tempo given below; if they do not sit on it, nothing is moved.",
+                    "Les voix sont coupées aux silences et chaque morceau glisse vers la ligne la plus proche de la grille, de cette part du chemin. La grille est lue sur les autres pistes au tempo donné en bas, passage par passage : les voix suivent donc des musiciens qui s'écartent du clic ; si elles ne s'y tiennent pas, rien n'est déplacé.",
+                    "The vocals are cut at the silences and each piece slides towards the nearest line of the grid, this share of the way. The grid is read from the other tracks at the tempo given below, passage by passage, so the vocals follow players who drift against the click; if they do not sit on it, nothing is moved.",
                 ),
             );
             if ui.available_size_before_wrap().x < 110.0 { ui.end_row(); }

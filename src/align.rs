@@ -128,15 +128,29 @@ pub fn starts(envelope: &[f32]) -> Vec<Start> {
     found
 }
 
+/// Players drift against the click: a guitar sits 60 ms behind it in a verse and on it in the
+/// next. The voice was sung with them, not with the click, so where the lines fall is read again
+/// passage by passage: over this many seconds around each instant, every [`DRIFT_EVERY`]
+/// seconds. Long enough to hold a few bars of starts, short enough to follow a hand. Choices.
+pub const DRIFT_OVER: f64 = 12.0;
+pub const DRIFT_EVERY: f64 = 3.0;
+/// A passage with fewer starts than this says nothing: it takes what its neighbours say.
+const DRIFT_STARTS: usize = 8;
+
 /// The lines the voice is put on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Grid {
     /// Seconds between two lines.
     pub step: f64,
-    /// Where the lines fall against the start of the files, in seconds, within half a step.
+    /// Where the lines fall against the start of the files, in seconds, within half a step, over
+    /// the whole song.
     pub offset: f64,
     /// How well the tracks it was read from sit on it, 0 to 1; `None` if it was not read from any.
     pub fit: Option<f64>,
+    /// How far the lines are from `offset` around each instant, in seconds, every
+    /// [`DRIFT_EVERY`] seconds from the start of the song: positive where the tracks play later.
+    /// Empty if they were not read passage by passage.
+    pub drift: Vec<f64>,
 }
 
 impl Grid {
@@ -157,6 +171,7 @@ impl Grid {
                 step,
                 offset: 0.0,
                 fit: None,
+                drift: Vec::new(),
             };
         }
         // The offset and the fit of the starts against lines this far apart.
@@ -171,20 +186,46 @@ impl Grid {
             (y.atan2(x) / TAU * step, (x * x + y * y).sqrt() / total.max(1e-12))
         };
         let (mut offset, mut fit) = against(step);
+        // The step the tracks sit on best: the one their drift is read on.
+        let mut judged = step;
         let mut lines = per_beat;
         while lines % 2 == 0 {
             lines /= 2;
-            let (coarse, held) = against(60.0 / bpm / lines as f64);
+            let wide = 60.0 / bpm / lines as f64;
+            let (coarse, held) = against(wide);
             if held > fit {
                 // Brought back to within half a step of the fine grid.
-                (offset, fit) = (coarse - (coarse / step).round() * step, held);
+                (offset, fit, judged) = (coarse - (coarse / step).round() * step, held, wide);
             }
         }
-        Grid {
+        let mut grid = Grid {
             step,
             offset,
             fit: Some(fit),
+            drift: Vec::new(),
+        };
+        if grid.trusted() {
+            grid.drift = drift(starts, offset, judged);
         }
+        grid
+    }
+
+    /// Where the lines fall around an instant, in seconds.
+    pub fn offset_at(&self, seconds: f64) -> f64 {
+        let Some(last) = self.drift.len().checked_sub(1) else {
+            return self.offset;
+        };
+        let place = (seconds / DRIFT_EVERY).clamp(0.0, last as f64);
+        let (before, share) = (place.floor() as usize, place.fract());
+        let after = (before + 1).min(last);
+        self.offset + self.drift[before] + (self.drift[after] - self.drift[before]) * share
+    }
+
+    /// The least and the most the lines move from `offset` along the song, in seconds.
+    pub fn drifts(&self) -> Option<(f64, f64)> {
+        let least = self.drift.iter().copied().reduce(f64::min)?;
+        let most = self.drift.iter().copied().reduce(f64::max)?;
+        Some((least, most))
     }
 
     /// Whether the voice may be put on it.
@@ -194,9 +235,53 @@ impl Grid {
 
     /// From an instant to the nearest line, in seconds: positive if the line comes after.
     pub fn to_line(&self, seconds: f64) -> f64 {
-        let lines = (seconds - self.offset) / self.step;
+        let lines = (seconds - self.offset_at(seconds)) / self.step;
         (lines.round() - lines) * self.step
     }
+}
+
+/// How far the starts sit from lines `step` apart and offset by `offset`, around each instant of
+/// the song: see [`Grid::drift`]. A passage that says nothing, for want of starts or because
+/// they do not agree, takes what the nearest ones that do say; if none does, there is no drift.
+fn drift(starts: &[(f64, f64)], offset: f64, step: f64) -> Vec<f64> {
+    let end = starts.iter().map(|start| start.0).fold(0.0, f64::max);
+    let count = (end / DRIFT_EVERY).ceil() as usize + 1;
+    let read: Vec<Option<f64>> = (0..count)
+        .map(|index| {
+            let centre = index as f64 * DRIFT_EVERY;
+            let (mut x, mut y, mut total, mut heard) = (0.0, 0.0, 0.0, 0);
+            for (at, weight) in starts {
+                // Starts count for less towards the ends of the passage.
+                let near = 1.0 - (at - centre).abs() / (DRIFT_OVER / 2.0);
+                if near <= 0.0 {
+                    continue;
+                }
+                let turn = TAU * ((at - offset) / step).fract();
+                x += weight * near * turn.cos();
+                y += weight * near * turn.sin();
+                total += weight * near;
+                heard += 1;
+            }
+            let fit = (x * x + y * y).sqrt() / total.max(1e-12);
+            (heard >= DRIFT_STARTS && fit >= FIT_NEEDED).then(|| y.atan2(x) / TAU * step)
+        })
+        .collect();
+    if read.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    (0..count)
+        .map(|index| {
+            let before = (0..=index).rev().find_map(|at| read[at].map(|value| (at, value)));
+            let after = (index..count).find_map(|at| read[at].map(|value| (at, value)));
+            match (before, after) {
+                (Some((from, a)), Some((to, b))) if to > from => {
+                    a + (b - a) * (index - from) as f64 / (to - from) as f64
+                }
+                (Some((_, value)), _) | (_, Some((_, value))) => value,
+                (None, None) => 0.0,
+            }
+        })
+        .collect()
 }
 
 /// A stretch of the take and how far it slides, in samples: positive is later.
@@ -380,6 +465,7 @@ mod tests {
             step: 0.5,
             offset: 0.0,
             fit: None,
+            drift: Vec::new(),
         };
         for (strength, left) in [(1.0, 0.0), (0.5, 0.5)] {
             let aligned = align(&take, RATE, &grid, strength);
@@ -406,6 +492,7 @@ mod tests {
             step: 0.5,
             offset: 0.0,
             fit: None,
+            drift: Vec::new(),
         };
         let aligned = align(&take, RATE, &grid, 1.0);
         assert!(!aligned.moved(), "{:?}", aligned.pieces);
@@ -421,6 +508,7 @@ mod tests {
             step: 0.5,
             offset: 0.0,
             fit: None,
+            drift: Vec::new(),
         };
         let aligned = align(&take, RATE, &grid, 1.0);
         assert!(aligned.pieces.len() >= 4);
@@ -444,6 +532,7 @@ mod tests {
             step: 0.5,
             offset: 0.0,
             fit: None,
+            drift: Vec::new(),
         };
         let aligned = align(&take, RATE, &grid, 1.0);
         assert_eq!(
@@ -491,5 +580,36 @@ mod tests {
         assert!((grid.offset - 0.02).abs() < 0.008, "{grid:?}");
         // Against another tempo it is still no grid.
         assert!(!Grid::read(93.0, 4, &played).trusted());
+    }
+
+    #[test]
+    fn the_lines_follow_a_player_who_drifts_against_the_click() {
+        // Eighth notes at 100 BPM for two minutes: on the click in the first, 50 ms behind it
+        // in the second.
+        let late = |at: f64| if at < 60.0 { 0.0 } else { 0.05 };
+        let played: Vec<(f64, f64)> = (0..400)
+            .map(|n| n as f64 * 0.3)
+            .map(|at| (at + late(at), 1.0))
+            .collect();
+        let grid = Grid::read(100.0, 4, &played);
+        assert!(grid.trusted(), "{grid:?}");
+        assert!((grid.offset_at(20.0) - 0.0).abs() < 0.005, "{}", grid.offset_at(20.0));
+        assert!(
+            (grid.offset_at(100.0) - 0.05).abs() < 0.005,
+            "{}",
+            grid.offset_at(100.0)
+        );
+        // A word sung with the player in the second minute is on a line, not 50 ms off one.
+        assert!(grid.to_line(90.0 + 0.05).abs() < 0.005);
+        let (least, most) = grid.drifts().unwrap();
+        assert!((most - least - 0.05).abs() < 0.008, "{least} {most}");
+        // A passage where nothing plays takes what is played around it.
+        let gap: Vec<(f64, f64)> = played
+            .iter()
+            .copied()
+            .filter(|(at, _)| !(70.0..100.0).contains(at))
+            .collect();
+        let grid = Grid::read(100.0, 4, &gap);
+        assert!((grid.offset_at(85.0) - 0.05).abs() < 0.005, "{}", grid.offset_at(85.0));
     }
 }

@@ -342,7 +342,7 @@ pub fn warnings(lang: Lang, mix: &Mix) -> Vec<String> {
             .to_string(),
         );
     }
-    if let Some(grid) = mix.grid {
+    if let Some(grid) = &mix.grid {
         match grid.fit {
             Some(fit) if !grid.trusted() => lines.push(format!(
                 "{} ({:.0} %) : {}",
@@ -356,16 +356,31 @@ pub fn warnings(lang: Lang, mix: &Mix) -> Vec<String> {
                     "the vocals were not put in time. Check the tempo."
                 )
             )),
-            Some(fit) => lines.push(format!(
-                "{} {:.0} %, {} {} ms.",
-                lang.pick(
-                    "Grille du calage : lue sur les autres pistes, qui s'y tiennent à",
-                    "Grid for the timing: read from the other tracks, which sit on it at"
-                ),
-                fit * 100.0,
-                lang.pick("décalée de", "offset by"),
-                lang.signed(grid.offset * 1000.0)
-            )),
+            Some(fit) => lines.push(
+                format!(
+                    "{} {:.0} %, {} {} ms.",
+                    lang.pick(
+                        "Grille du calage : lue sur les autres pistes, qui s'y tiennent à",
+                        "Grid for the timing: read from the other tracks, which sit on it at"
+                    ),
+                    fit * 100.0,
+                    lang.pick("décalée de", "offset by"),
+                    lang.signed(grid.offset * 1000.0)
+                ) + &match grid.drifts() {
+                    // Said only where the players move against the click by more than is heard.
+                    Some((least, most)) if most - least >= 2.0 * crate::align::IN_TIME => format!(
+                        " {} {} {} {} ms.",
+                        lang.pick(
+                            "Elle suit ces pistes passage par passage : de",
+                            "It follows those tracks passage by passage: from"
+                        ),
+                        lang.signed((grid.offset + least) * 1000.0),
+                        lang.pick("à", "to"),
+                        lang.signed((grid.offset + most) * 1000.0)
+                    ),
+                    _ => String::new(),
+                },
+            ),
             None => lines.push(
                 lang.pick(
                     "Grille du calage : celle du tempo, faute d'autres pistes pour la vérifier.",

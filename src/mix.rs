@@ -1966,7 +1966,7 @@ mod tests {
             ..Options::assisted()
         };
         let mix = mix(&folder.song(24.0), &options).unwrap();
-        let grid = mix.grid.unwrap();
+        let grid = mix.grid.clone().unwrap();
         assert!(grid.trusted() && grid.fit.unwrap() > 0.8, "{grid:?}");
         let voice = by_name(&mix, "08 Voix");
         assert!(voice.aligned.is_some());
