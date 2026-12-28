@@ -197,6 +197,22 @@ struct App {
     reference_note: Option<String>,
     /// The proposals that were turned down, by the reference they came from.
     refused: Vec<(String, Lever)>,
+    /// The proposals taken or undone whose mix is still being worked out: true for taken.
+    moving: Vec<(Lever, bool)>,
+    /// How far each part of the spectrum stood from the reference before its proposal was taken.
+    toward_before: [Option<f64>; 4],
+    /// The fader moves as they were before a proposal changed them, and the gap it answered.
+    ride_taken: Option<(Ride, f64, f64)>,
+}
+
+/// What the listener does with a proposal.
+#[derive(Clone, Copy)]
+enum Act {
+    Take(Lever, f64),
+    Undo(Lever),
+    UndoAll,
+    Refuse(Lever),
+    Again(Lever),
 }
 
 /// What the middle of the window shows under the figures of the mix.
@@ -256,7 +272,16 @@ impl App {
             reference_file: None,
             reference_note: None,
             refused: Vec::new(),
+            moving: Vec::new(),
+            toward_before: [None; 4],
+            ride_taken: None,
         };
+        // `REGIE_TOWARD` starts with proposals already taken ("0,0,1.5,3"), to work on the window.
+        if let Ok(toward) = std::env::var("REGIE_TOWARD") {
+            for (gain, said) in app.options.toward.iter_mut().zip(toward.split(',')) {
+                *gain = said.trim().parse().unwrap_or(0.0);
+            }
+        }
         if std::env::var("REGIE_DEMO").is_ok_and(|value| value == "1") {
             app.load_demo(&context.egui_ctx);
         } else if !inputs.is_empty() {
@@ -873,105 +898,274 @@ impl App {
                             ui.label(RichText::new(line).size(13.0));
                         });
                     }
-                    // What could be done about it: each to take or to leave.
+                    // What could be done about it. Each proposal says where it stands: to decide,
+                    // being worked into the mix, in the mix (and how to take it back), or turned down.
                     let proposals = gap.proposals(lang, mine, reference);
-                    let mut act = None;
-                    if !proposals.is_empty() {
-                        ui.add_space(12.0);
-                        ui.label(caps(self.t("Pour s'en rapprocher", "To come closer to it")));
-                        ui.label(dim(self.t(
-                            "Chaque proposition se prend ou se laisse ; ce qui est appliqué s'entend aussitôt et s'annule d'un clic.",
-                            "Each proposal is yours to take or leave; what is applied is heard at once and undone in one click.",
-                        )));
+                    let fresh = self.fresh();
+                    if fresh {
+                        self.moving.clear();
+                    }
+                    let mut act: Option<Act> = None;
+                    let rows: Vec<_> = [Lever::Tone(0), Lever::Tone(1), Lever::Tone(2), Lever::Tone(3), Lever::Ride]
+                        .into_iter()
+                        .filter_map(|lever| {
+                            let proposal = proposals.iter().find(|proposal| proposal.lever == lever).cloned();
+                            let taken = match lever {
+                                Lever::Tone(zone) => Some(self.options.toward[zone]).filter(|gain| *gain != 0.0),
+                                Lever::Ride => self.ride_taken.map(|(_, was, _)| self.options.ride_depth - was),
+                            };
+                            let moving = self.moving.iter().find(|(moved, _)| *moved == lever).map(|(_, taking)| *taking);
+                            let refused = self.refused.iter().any(|(name, turned)| name == &reference.name && *turned == lever);
+                            (proposal.is_some() || taken.is_some() || moving.is_some())
+                                .then_some((lever, proposal, taken, moving, refused))
+                        })
+                        .collect();
+                    if !rows.is_empty() {
+                        let count = |wanted: &dyn Fn(&(Lever, Option<reference::Proposal>, Option<f64>, Option<bool>, bool)) -> bool| {
+                            rows.iter().filter(|row| wanted(row)).count()
+                        };
+                        let busy = count(&|row| row.3.is_some());
+                        let done = count(&|row| row.3.is_none() && row.2.is_some());
+                        let open = count(&|row| row.3.is_none() && row.2.is_none() && !row.4);
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(caps(self.t("Pour s'en rapprocher", "To come closer to it")));
+                            if open > 0 {
+                                chip(ui, &format!("{open} {}", self.t("à décider", "to decide")), ACCENT, false);
+                            }
+                            if busy > 0 {
+                                chip(ui, &format!("{busy} {}", self.t("en cours", "in progress")), WARN, false);
+                            }
+                            if done > 0 {
+                                chip(ui, &format!("{done} {}", self.t("dans le mix", "in the mix")), GOOD, false);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().button_padding = vec2(8.0, 2.0);
+                                if done + busy > 0
+                                    && ui
+                                        .add_enabled(fresh, ghost(self.t("Tout annuler", "Undo all")))
+                                        .on_hover_text(self.t(
+                                            "Retire du mix tout ce qui a été appliqué ici.",
+                                            "Takes out of the mix all that was applied here.",
+                                        ))
+                                        .clicked()
+                                {
+                                    act = Some(Act::UndoAll);
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if fresh {
+                                ui.label(dim(self.t(
+                                    "Chaque proposition se prend ou se laisse. Ce qui est appliqué s'entend aussitôt, se remesure, et s'annule quand vous voulez.",
+                                    "Each proposal is yours to take or leave. What is applied is heard at once, measured again, and undone whenever you like.",
+                                )));
+                            } else {
+                                ui.add(egui::Spinner::new().size(12.0).color(WARN));
+                                ui.label(RichText::new(self.t(
+                                    "Le mix se recalcule avec vos choix : l'écart à la référence sera remesuré dans un instant.",
+                                    "The mix is being worked out with your choices: the gap to the reference will be measured again in a moment.",
+                                )).size(13.0).color(WARN));
+                            }
+                        });
                         ui.add_space(2.0);
                     }
-                    for proposal in &proposals {
-                        let refused = self
-                            .refused
-                            .iter()
-                            .any(|(name, lever)| name == &reference.name && *lever == proposal.lever);
+                    let apart = |value: f64, unit: &str| {
+                        if value.abs() < 0.5 {
+                            self.t("au niveau de la référence", "level with the reference").to_string()
+                        } else {
+                            format!(
+                                "{} {unit} {}",
+                                lang.plain(value.abs()),
+                                if value > 0.0 {
+                                    self.t("de plus que la référence", "more than the reference")
+                                } else {
+                                    self.t("de moins que la référence", "less than the reference")
+                                }
+                            )
+                        }
+                    };
+                    for (lever, proposal, taken, moving, refused) in &rows {
+                        let (lever, refused) = (*lever, *refused);
+                        let (tint, word) = match (moving, taken, refused) {
+                            (Some(true), _, _) => (WARN, self.t("Application…", "Applying…")),
+                            (Some(false), _, _) => (WARN, self.t("Annulation…", "Undoing…")),
+                            (None, Some(_), _) => (GOOD, self.t("Dans le mix", "In the mix")),
+                            (None, None, true) => (TEXT_DIM, self.t("Refusée", "Turned down")),
+                            (None, None, false) => (ACCENT, self.t("Proposée", "Proposed")),
+                        };
+                        let title = match (taken, lever) {
+                            (Some(gain), Lever::Tone(_)) => format!(
+                                "{}, {} dB {}",
+                                lever.name(lang),
+                                lang.signed(*gain),
+                                self.t("sur toutes les pistes", "on every track")
+                            ),
+                            (Some(depth), Lever::Ride) => format!("{}, {:+.0} %", lever.name(lang), depth * 100.0),
+                            (None, _) => proposal.as_ref().map_or_else(|| lever.name(lang).to_string(), |proposal| proposal.text.clone()),
+                        };
+                        let (now, before, unit) = match lever {
+                            Lever::Tone(zone) => (gap.zone(mine, reference, zone), self.toward_before[zone], "dB"),
+                            Lever::Ride => (gap.range_lu, self.ride_taken.map(|(_, _, gap)| gap), "LU"),
+                        };
+                        let detail = match (moving, taken, before) {
+                            (Some(_), _, _) => self.t("L'écart sera remesuré dès que le mix est prêt.", "The gap will be measured again once the mix is ready.").to_string(),
+                            (None, Some(_), Some(before)) => format!(
+                                "{} {} · {} {}",
+                                self.t("Avant :", "Before:"),
+                                apart(before, unit),
+                                self.t("maintenant :", "now:"),
+                                apart(now, unit)
+                            ),
+                            _ => format!("{} {}", self.t("Écart mesuré :", "Gap measured:"), apart(now, unit)),
+                        };
+                        let settled = moving.is_none() && taken.is_some();
                         egui::Frame::new()
-                            .fill(WELL)
+                            .fill(if settled { mixed(WELL, GOOD, 0.07) } else { WELL })
+                            .stroke(Stroke::new(1.0_f32, mixed(WELL, tint, if refused { 0.0 } else { 0.4 })))
                             .corner_radius(9.0)
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.spacing_mut().button_padding = vec2(12.0, 4.0);
-                                    if refused {
-                                        if ui.add(ghost(self.t("Reproposer", "Propose again"))).clicked() {
-                                            act = Some((proposal.lever, 0.0));
+                                ui.allocate_ui_with_layout(
+                                    vec2(ui.available_width(), 38.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.spacing_mut().button_padding = vec2(12.0, 4.0);
+                                        if moving.is_some() {
+                                            // Nothing to press while the mix is being worked out.
+                                        } else if taken.is_some() {
+                                            let undo = ui.button(self.t("Annuler", "Undo")).on_hover_text(self.t(
+                                                "Retire ce changement du mix : il revient comme avant.",
+                                                "Takes this change out of the mix: it comes back as it was.",
+                                            ));
+                                            if undo.clicked() {
+                                                act = Some(Act::Undo(lever));
+                                            }
+                                            if let Some(proposal) = proposal {
+                                                let more = match lever {
+                                                    Lever::Tone(_) => format!("{} {} dB", self.t("Encore", "Another"), lang.signed(proposal.change)),
+                                                    Lever::Ride => format!("{} {:+.0} %", self.t("Encore", "Another"), proposal.change * 100.0),
+                                                };
+                                                let again = ui.button(more).on_hover_text(self.t(
+                                                    "Il reste un écart : un pas de plus dans le même sens, remesuré ensuite.",
+                                                    "A gap is left: one more step the same way, measured again afterwards.",
+                                                ));
+                                                if again.clicked() {
+                                                    act = Some(Act::Take(lever, proposal.change));
+                                                }
+                                            }
+                                        } else if refused {
+                                            if ui.add(ghost(self.t("Reproposer", "Propose again"))).clicked() {
+                                                act = Some(Act::Again(lever));
+                                            }
+                                        } else if let Some(proposal) = proposal {
+                                            let refuse = ui.button(self.t("Refuser", "Turn down")).on_hover_text(self.t(
+                                                "Laisse le mix tel quel sur ce point ; la proposition reste là, grisée, si vous changez d'avis.",
+                                                "Leaves the mix as it is on this point; the proposal stays here, greyed, should you change your mind.",
+                                            ));
+                                            if refuse.clicked() {
+                                                act = Some(Act::Refuse(lever));
+                                            }
+                                            let apply = ui.add(primary(self.t("Appliquer", "Apply"))).on_hover_text(self.t(
+                                                "Refait le mix avec ce changement. Vous l'entendez aussitôt, et un bouton « Annuler » le retire.",
+                                                "Works the mix out again with this change. You hear it at once, and an \"Undo\" button takes it back.",
+                                            ));
+                                            if apply.clicked() {
+                                                act = Some(Act::Take(lever, proposal.change));
+                                            }
                                         }
-                                        ui.label(dim(self.t("refusée", "turned down")));
-                                    } else {
-                                        let refuse = ui.button(self.t("Refuser", "Turn down")).on_hover_text(self.t(
-                                    "Laisse le mix comme il est sur ce point, et ne le propose plus pour cette référence.",
-                                    "Leaves the mix as it is on this point, and no longer proposes it for this reference.",
-                                        ));
-                                        if refuse.clicked() {
-                                            self.refused.push((reference.name.clone(), proposal.lever));
-                                        }
-                                        let apply = ui.add(primary(self.t("Appliquer", "Apply"))).on_hover_text(self.t(
-                                    "Applique ce changement au mix, qui est mesuré à nouveau. C'est un pas vers la référence, pas tout l'écart d'un coup : s'il en reste, Régie le reproposera. Le changement se voit dans les filtres de chaque piste et reste modifiable dans Bitwig.",
-                                    "Applies this change to the mix, which is measured again. It is a step towards the reference, not the whole gap at once: if some is left, Régie will propose again. The change shows in the filters of each track and can still be changed in Bitwig.",
-                                        ));
-                                        if apply.clicked() {
-                                            act = Some((proposal.lever, proposal.change));
-                                        }
-                                    }
-                                    ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
-                                        let ink = if refused { TEXT_DIM } else { TEXT };
-                                        ui.label(RichText::new(&proposal.text).size(13.5).color(ink));
-                                    });
-                                });
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 12.0;
+                                            // Where the proposal stands, always in the same place.
+                                            let (badge, _) = ui.allocate_exact_size(vec2(112.0, 24.0), Sense::hover());
+                                            ui.painter().rect_filled(badge, 12.0, mixed(WELL, tint, 0.2));
+                                            let mark = pos2(badge.left() + 14.0, badge.center().y);
+                                            if moving.is_some() {
+                                                egui::Spinner::new().color(tint).paint_at(ui, Rect::from_center_size(mark, vec2(11.0, 11.0)));
+                                            } else if settled {
+                                                let tick = vec![mark + vec2(-4.0, 0.0), mark + vec2(-1.0, 3.5), mark + vec2(4.5, -3.5)];
+                                                ui.painter().add(Shape::line(tick, Stroke::new(1.8_f32, tint)));
+                                            } else {
+                                                ui.painter().circle_filled(mark, 3.5, tint);
+                                            }
+                                            ui.painter().text(
+                                                pos2(badge.left() + 27.0, badge.center().y),
+                                                Align2::LEFT_CENTER,
+                                                word,
+                                                medium(12.0),
+                                                mixed(TEXT, tint, 0.5),
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                let ink = if refused && !settled { TEXT_DIM } else { TEXT };
+                                                ui.add(egui::Label::new(RichText::new(&title).size(13.5).color(ink)).truncate());
+                                                ui.add(egui::Label::new(RichText::new(&detail).size(12.0).color(TEXT_DIM)).truncate());
+                                            });
+                                        });
+                                    },
+                                );
                             });
                     }
-                    // What was taken so far, and the way back.
-                    let toward = self.options.toward;
-                    if toward != [0.0; 4] {
-                        let names = [
-                            self.t("graves", "lows"),
-                            self.t("bas-médiums", "low mids"),
-                            self.t("médiums", "mids"),
-                            self.t("aigus", "highs"),
-                        ];
-                        let taken: Vec<String> = names
-                            .iter()
-                            .zip(toward)
-                            .filter(|(_, gain)| *gain != 0.0)
-                            .map(|(name, gain)| format!("{name} {} dB", lang.signed(gain)))
-                            .collect();
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.label(
-                                RichText::new(format!("{} {}", self.t("Appliqué au mix :", "Applied to the mix:"), taken.join(", ")))
-                                    .size(13.0)
-                                    .color(GOOD),
-                            );
-                            if ui.add(ghost(self.t("Tout annuler", "Undo all"))).clicked() {
-                                self.options.toward = [0.0; 4];
-                                self.changed(ui.ctx());
+                    let undo = |app: &mut Self, lever: Lever| {
+                        match lever {
+                            Lever::Tone(zone) => {
+                                app.options.toward[zone] = 0.0;
+                                app.toward_before[zone] = None;
                             }
-                        });
-                    }
+                            Lever::Ride => {
+                                if let Some((ride, depth, _)) = app.ride_taken.take() {
+                                    app.options.ride = ride;
+                                    app.options.ride_depth = depth;
+                                }
+                            }
+                        }
+                        app.moving.retain(|(moved, _)| *moved != lever);
+                        app.moving.push((lever, false));
+                    };
                     match act {
-                        Some((lever, 0.0)) => self
+                        Some(Act::Take(lever, change)) => {
+                            match lever {
+                                Lever::Tone(zone) => {
+                                    if self.options.toward[zone] == 0.0 {
+                                        self.toward_before[zone] = Some(gap.zone(mine, reference, zone));
+                                    }
+                                    let most = mix::TOWARD_MOST;
+                                    self.options.toward[zone] = (self.options.toward[zone] + change).clamp(-most, most);
+                                }
+                                Lever::Ride => {
+                                    if self.ride_taken.is_none() {
+                                        self.ride_taken = Some((self.options.ride, self.options.ride_depth, gap.range_lu));
+                                    }
+                                    if self.options.ride == Ride::None {
+                                        self.options.ride = Ride::Lead;
+                                    }
+                                    self.options.ride_depth = (self.options.ride_depth + change).clamp(0.5, 2.0);
+                                }
+                            }
+                            self.moving.retain(|(moved, _)| *moved != lever);
+                            self.moving.push((lever, true));
+                            self.changed(ui.ctx());
+                        }
+                        Some(Act::Undo(lever)) => {
+                            undo(self, lever);
+                            self.changed(ui.ctx());
+                        }
+                        Some(Act::UndoAll) => {
+                            for (lever, _, taken, _, _) in &rows {
+                                if taken.is_some() {
+                                    undo(self, *lever);
+                                }
+                            }
+                            self.changed(ui.ctx());
+                        }
+                        Some(Act::Refuse(lever)) => self.refused.push((reference.name.clone(), lever)),
+                        Some(Act::Again(lever)) => self
                             .refused
                             .retain(|(name, refused)| !(name == &reference.name && *refused == lever)),
-                        Some((Lever::Tone(zone), change)) => {
-                            let most = mix::TOWARD_MOST;
-                            self.options.toward[zone] = (self.options.toward[zone] + change).clamp(-most, most);
-                            self.changed(ui.ctx());
-                        }
-                        Some((Lever::Ride, change)) => {
-                            if self.options.ride == Ride::None {
-                                self.options.ride = Ride::Lead;
-                            }
-                            self.options.ride_depth = (self.options.ride_depth + change).clamp(0.5, 2.0);
-                            self.changed(ui.ctx());
-                        }
                         None => {}
                     }
                 }

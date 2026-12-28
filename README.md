@@ -335,7 +335,7 @@ would bring it closer: one filter per zone (shelf under 110 Hz, bells at 250 Hz 
 shelf above 4.5 kHz), the same on every track, and deeper or shallower fader moves. Each proposal
 is applied or turned down (buttons in the window, `--tone` on the command line); nothing changes
 without that. A proposal is a step of 3 dB at most: the mix is measured again and what is left
-is proposed again. The width and the peaks are told, with no proposal. A gap under 1.5 dB is not reported. A mix before mastering has higher peaks than a
+is proposed again. In the window each proposal says where it stands: "Proposed", "Applying…" while the mix is worked out, "In the mix" (with the gap before and now, and an "Undo" button) or "Turned down"; "Undo all" takes out all that was applied. The width and the peaks are told, with no proposal. A gap under 1.5 dB is not reported. A mix before mastering has higher peaks than a
 released song: that is expected.
 
 ## Sources

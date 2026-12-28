@@ -356,7 +356,7 @@ rapprocher : un filtre par zone (étagère sous 110 Hz, cloches à 250 Hz et 1,4
 au-dessus de 4,5 kHz), le même sur toutes les pistes, et un suivi du fader plus ou moins ample.
 Chaque proposition s'applique ou se refuse (boutons dans la fenêtre, `--tone` en ligne de
 commande) ; rien n'est changé sans cela. Une proposition est un pas de 3 dB au plus : le mix est
-mesuré à nouveau, et le reste est reproposé. La largeur et les crêtes sont dites, sans proposition.
+mesuré à nouveau, et le reste est reproposé. Dans la fenêtre, chaque proposition dit où elle en est : « Proposée », « Application… » pendant que le mix se recalcule, « Dans le mix » (avec l'écart avant et maintenant, et un bouton « Annuler ») ou « Refusée » ; « Tout annuler » retire tout ce qui a été appliqué. La largeur et les crêtes sont dites, sans proposition.
 Un écart de moins de 1,5 dB n'est pas signalé. Un mix avant mastering a des crêtes plus hautes
 qu'un titre publié : c'est attendu.
 

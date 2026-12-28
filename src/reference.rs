@@ -291,6 +291,22 @@ pub struct Proposal {
 const TONE_STEP: f64 = 3.0;
 const RIDE_STEP: f64 = 0.25;
 
+impl Lever {
+    /// What the lever is, and what it moves in the mix.
+    pub fn name(self, lang: Lang) -> &'static str {
+        match self {
+            Lever::Tone(0) => lang.pick("Graves : étagère sous 110 Hz", "Lows: shelf under 110 Hz"),
+            Lever::Tone(1) => lang.pick("Bas-médiums : cloche à 250 Hz", "Low mids: bell at 250 Hz"),
+            Lever::Tone(2) => lang.pick("Médiums : cloche à 1,4 kHz", "Mids: bell at 1.4 kHz"),
+            Lever::Tone(_) => lang.pick("Aigus : étagère au-dessus de 4,5 kHz", "Highs: shelf above 4.5 kHz"),
+            Lever::Ride => lang.pick(
+                "Nuances : ampleur du suivi du fader",
+                "Dynamics: depth of the fader moves",
+            ),
+        }
+    }
+}
+
 impl Gap {
     /// What could be changed in the mix to bring it towards the reference, where they differ
     /// enough to be worth it. The width and the height of the peaks are told by
@@ -298,13 +314,8 @@ impl Gap {
     /// that are the mixer's to choose, the second of mastering.
     pub fn proposals(&self, lang: Lang, mix: &Profile, reference: &Profile) -> Vec<Proposal> {
         let mut proposals = Vec::new();
-        let zones = [
-            lang.pick("Graves : étagère sous 110 Hz", "Lows: shelf under 110 Hz"),
-            lang.pick("Bas-médiums : cloche à 250 Hz", "Low mids: bell at 250 Hz"),
-            lang.pick("Médiums : cloche à 1,4 kHz", "Mids: bell at 1.4 kHz"),
-            lang.pick("Aigus : étagère au-dessus de 4,5 kHz", "Highs: shelf above 4.5 kHz"),
-        ];
-        for (zone, name) in zones.into_iter().enumerate() {
+        for zone in 0..ZONES.len() {
+            let name = Lever::Tone(zone).name(lang);
             let gap = self.zone(mix, reference, zone);
             if gap.abs() >= TONE_WORTH {
                 let change = (-gap).clamp(-TONE_STEP, TONE_STEP);
