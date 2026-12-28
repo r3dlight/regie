@@ -57,6 +57,11 @@ impl Lang {
         self.pick("apres.wav", "after.wav")
     }
 
+    /// The folder of the instruments written again, brought back to the grid.
+    pub fn timed(self) -> &'static str {
+        self.pick("recalées", "timed")
+    }
+
     pub fn report(self) -> &'static str {
         self.pick("rapport.txt", "report.txt")
     }
@@ -507,8 +512,25 @@ pub fn device(lang: Lang, device: &Device) -> String {
     }
 }
 
-/// How a voice was put in time, in a line; nothing if it was not looked at.
+/// How a track was put in time, in a line; nothing if it was not looked at.
 pub fn timing(lang: Lang, track: &Track) -> Option<String> {
+    if let Some(map) = &track.timed {
+        let (least, most) = map.slides();
+        return Some(format!(
+            "{} {} {} {} ms {}",
+            lang.pick(
+                "Calage : ramenée sur la grille, glissée de",
+                "Timing: brought back to the grid, slid by"
+            ),
+            lang.signed(least * 1000.0),
+            lang.pick("à", "to"),
+            lang.signed(most * 1000.0),
+            lang.pick(
+                "au fil du morceau, par un léger étirement",
+                "along the song, by a slight stretch"
+            )
+        ));
+    }
     let aligned = track.aligned.as_ref()?;
     Some(if aligned.moved() {
         format!(

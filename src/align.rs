@@ -315,8 +315,10 @@ impl Aligned {
 }
 
 /// Cuts a take at the dips before its starts and slides each piece `strength` of the way to the
-/// nearest line (1 for all the way).
-pub fn align(mono: &[f32], rate: u32, grid: &Grid, strength: f64) -> Aligned {
+/// nearest line (1 for all the way). `follow` says how far the tracks the grid was read from are
+/// slid at an instant, in seconds, when they are themselves brought back to the tempo: each piece
+/// goes with them, so that the voice stays where it was sung against them.
+pub fn align(mono: &[f32], rate: u32, grid: &Grid, strength: f64, follow: &dyn Fn(f64) -> f64) -> Aligned {
     let envelope = envelope(mono, rate);
     let starts = starts(&envelope);
     let hop = ((rate as f64 * HOP) as usize).max(1);
@@ -325,19 +327,21 @@ pub fn align(mono: &[f32], rate: u32, grid: &Grid, strength: f64) -> Aligned {
     let (mut within_reach, mut was, mut is) = (0, 0.0, 0.0);
     // Where each piece begins in the take, and its slide. The first holds what comes before the
     // first start and stays put.
-    let mut cuts: Vec<(usize, i64)> = vec![(0, 0)];
+    let with = |seconds: f64| (follow(seconds) * rate as f64).round() as i64;
+    let mut cuts: Vec<(usize, i64)> = vec![(0, with(0.0))];
     let quiet = loud(&envelope) - QUIET;
     for start in starts.iter().filter(|start| envelope[start.dip] <= quiet) {
         let away = grid.to_line(start.at as f64 * HOP);
-        let mut shift = 0;
+        let mut own = 0;
         if away.abs() <= reach {
             if away.abs() > IN_TIME {
-                shift = (strength * away * rate as f64).round() as i64;
+                own = (strength * away * rate as f64).round() as i64;
             }
             within_reach += 1;
             was += away.abs();
-            is += (away - shift as f64 / rate as f64).abs();
+            is += (away - own as f64 / rate as f64).abs();
         }
+        let shift = own + with(start.at as f64 * HOP);
         let cut = (start.dip * hop).min(mono.len());
         // A slide of less than a millisecond from the piece before is not worth a cut.
         let previous = cuts.last().map_or(0, |last| last.1);
@@ -468,7 +472,7 @@ mod tests {
             drift: Vec::new(),
         };
         for (strength, left) in [(1.0, 0.0), (0.5, 0.5)] {
-            let aligned = align(&take, RATE, &grid, strength);
+            let aligned = align(&take, RATE, &grid, strength, &|_| 0.0);
             assert_eq!(aligned.within_reach, 5);
             let after = found(&render(std::slice::from_ref(&take), &aligned)[0]);
             assert_eq!(after.len(), sung.len(), "{after:?}");
@@ -494,7 +498,7 @@ mod tests {
             fit: None,
             drift: Vec::new(),
         };
-        let aligned = align(&take, RATE, &grid, 1.0);
+        let aligned = align(&take, RATE, &grid, 1.0, &|_| 0.0);
         assert!(!aligned.moved(), "{:?}", aligned.pieces);
         assert_eq!(aligned.pieces.len(), 1);
         assert_eq!(render(std::slice::from_ref(&take), &aligned)[0], take);
@@ -510,7 +514,7 @@ mod tests {
             fit: None,
             drift: Vec::new(),
         };
-        let aligned = align(&take, RATE, &grid, 1.0);
+        let aligned = align(&take, RATE, &grid, 1.0, &|_| 0.0);
         assert!(aligned.pieces.len() >= 4);
         for pair in aligned.pieces.windows(2) {
             assert!(pair[0].to <= pair[1].from, "the take is read once: {pair:?}");
@@ -534,7 +538,7 @@ mod tests {
             fit: None,
             drift: Vec::new(),
         };
-        let aligned = align(&take, RATE, &grid, 1.0);
+        let aligned = align(&take, RATE, &grid, 1.0, &|_| 0.0);
         assert_eq!(
             aligned.pieces.len(),
             3,

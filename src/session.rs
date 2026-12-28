@@ -499,7 +499,8 @@ impl Session {
             ));
         }
         std::fs::create_dir_all(folder).map_err(|error| format!("{} : {error}", folder.display()))?;
-        self.write(mix, bpm, &written)
+        let timed = output::timed(mix, &folder.join(lang.timed()))?;
+        self.write(mix, bpm, &written, &timed)
             .map_err(|error| format!("{} : {error}", written.display()))?;
         let beside = output::write_beside(mix, folder, bpm, lang, &self.notes(lang))?;
         Ok(std::iter::once(written).chain(beside).collect())
@@ -529,8 +530,8 @@ impl Session {
     }
 
     /// The project with the mix in place of what its mixed tracks carried.
-    fn remixed(&self, mix: &Mix, bpm: f64) -> (Element, Vec<(String, Added)>) {
-        let tracks = output::project_tracks(mix);
+    fn remixed(&self, mix: &Mix, bpm: f64, timed: &[(PathBuf, PathBuf)]) -> (Element, Vec<(String, Added)>) {
+        let tracks = output::project_tracks(mix, timed);
         let presets = dawproject::preset_names(&tracks);
         let mut root = self.root.clone();
         let mut ids = Ids::new("regie");
@@ -610,7 +611,7 @@ impl Session {
                     }
                 }
             }
-            added.push((file, Added::File(stem.clone())));
+            added.push((file, Added::File(track.played().to_path_buf())));
             for (plugin, preset) in track.plugins.iter().zip(&presets[index]) {
                 added.push((preset.clone(), Added::Bytes(plugin.preset.clone())));
             }
@@ -652,9 +653,9 @@ impl Session {
     }
 
     /// Writes the project with the mix in it to `path`, which must not exist yet. `bpm` is the
-    /// tempo the mix was made at.
-    pub fn write(&self, mix: &Mix, bpm: f64, path: &Path) -> io::Result<()> {
-        let (root, added) = self.remixed(mix, bpm);
+    /// tempo the mix was made at, `timed` what [`output::timed`] wrote for it.
+    pub fn write(&self, mix: &Mix, bpm: f64, path: &Path, timed: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+        let (root, added) = self.remixed(mix, bpm, timed);
         // Never over a file that is there, least of all the project that was read.
         let mut zip = Zip::new(BufWriter::new(File::create_new(path)?));
         zip.add("project.xml", root.document().as_bytes())?;
@@ -1017,10 +1018,10 @@ mod tests {
         assert_eq!(sources.len(), 2);
         let mix = mix::mix(&sources, &Options::default()).unwrap();
         let out = folder.join("out.dawproject");
-        session.write(&mix, 120.0, &out).unwrap();
+        session.write(&mix, 120.0, &out, &[]).unwrap();
         // A project that is there is never written over.
-        assert!(session.write(&mix, 120.0, &out).is_err());
-        assert!(session.write(&mix, 120.0, &path).is_err());
+        assert!(session.write(&mix, 120.0, &out, &[]).is_err());
+        assert!(session.write(&mix, 120.0, &path, &[]).is_err());
 
         let archive = Archive::open(&out).unwrap();
         let root = xml::parse(&String::from_utf8(archive.read("project.xml").unwrap()).unwrap()).unwrap();

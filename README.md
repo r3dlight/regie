@@ -64,6 +64,7 @@ regie --demo /tmp/trial && regie /tmp/trial
 | `-o`, `--out <folder>` | Where to write. Default: `regie` inside the folder of the stems. |
 | `--bpm <tempo>` | Tempo of the song, 120 by default. The sound is not stretched; the tempo places the automation, so do not change it in the host afterwards. When it is given, the vocals are put in time. |
 | `--align <%>` | Share of the way the vocals go to the grid, 50 by default; 0 for none. |
+| `--tight <%>` | Share of the way the instruments that drift from the click go back to it, by a slight stretch, 100 by default; 0 for none. |
 | `--grid 8\|16` | Grid for the timing: eighth or sixteenth notes (the default). |
 | `--voice <style>` | Treatment of the vocals: `natural` (default), `modern`, `vintage`, `intimate`, `spoken`. |
 | `--amount <%>` | How much of that treatment, 100 by default, from 0 to 150. |
@@ -178,9 +179,18 @@ The window is in French or in English, and "Trial song" loads the synthetic song
 With a tempo given (`--bpm`, or the field at the bottom of the window), the vocals are **cut at
 their silences and each piece slides towards the nearest line of the grid**, by the share asked
 (`--align`, 50 % by default), with a fade of 5 ms on each side of a cut. In the project each piece
-is an event of sound in the clip, which you can move again.
+is a clip of its own on the track, which you can move again.
 
-- Nothing is stretched. Only what is separated from its neighbours by a deep dip of the level
+**The instruments are brought back to the grid** where they drift from it along the song
+(`--tight`, "Instrument timing", 100 % by default). The drift is read from their starts, passage
+by passage (12 s around each instant); the sound is slid by as much with a stretch of less than
+one percent that keeps the pitch (WSOLA): each stroke keeps its place among its neighbours, it is
+the whole passage that comes back to the click. The vocals are not stretched: their pieces go
+with the instruments they were sung against. The project then plays a copy of the track put back
+in time, written in the folder `timed`; a drift that stays under 10 ms is left alone. This
+stretch has never been tuned by ear.
+
+- No vocal is stretched. Only what is separated from its neighbours by a deep dip of the level
   moves: words and phrases, not the syllables inside a held phrase, which sliding would break.
   Inside a phrase, the time of each note can be moved in Tessiture.
 - A start already within 10 ms of its line is left alone, and one further than 35 % of the step

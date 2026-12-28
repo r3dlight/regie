@@ -68,6 +68,7 @@ regie --demo /tmp/essai && regie /tmp/essai
 | `-o`, `--out <dossier>` | Où écrire. Par défaut : `regie` dans le dossier des pistes. |
 | `--bpm <tempo>` | Tempo du morceau, 120 par défaut. Le son n'est pas étiré ; le tempo place l'automation, donc ne le changez pas ensuite dans l'hôte. Donné, les voix sont calées. |
 | `--align <%>` | Part du chemin que les voix font vers la grille, 50 par défaut ; 0 pour aucun. |
+| `--tight <%>` | Part du chemin que les instruments qui s'écartent du clic font vers lui, par un léger étirement, 100 par défaut ; 0 pour aucun. |
 | `--grid 8\|16` | Grille du calage : croches ou doubles croches (par défaut). |
 | `--voice <style>` | Traitement des voix : `naturel` (par défaut), `moderne`, `vintage`, `intime`, `parle`. |
 | `--amount <%>` | Dose de ce traitement, 100 par défaut, de 0 à 150. |
@@ -191,9 +192,18 @@ synthétique pour l'essayer.
 Avec un tempo donné (`--bpm`, ou le champ en bas de la fenêtre), les voix sont **coupées à leurs
 silences et chaque morceau glisse vers la ligne la plus proche de la grille**, de la part demandée
 (`--align`, 50 % par défaut), avec un fondu de 5 ms de chaque côté d'une coupe. Dans le projet,
-chaque morceau est un événement de son dans le clip, que vous pouvez encore déplacer.
+chaque morceau est un clip à part sur la piste, que vous pouvez encore déplacer.
 
-- Rien n'est étiré. Seul bouge ce qu'un creux profond du niveau sépare de ses voisins : des mots
+**Les instruments sont ramenés sur la grille** là où ils s'en écartent au fil du morceau
+(`--tight`, « Calage des instruments », 100 % par défaut). L'écart est lu sur leurs attaques,
+passage par passage (12 s autour de chaque instant) ; le son est glissé d'autant par un étirement
+de moins d'un pour cent, qui garde la hauteur (WSOLA) : chaque coup garde sa place parmi ses
+voisins, c'est le passage entier qui revient sur le clic. Les voix, elles, ne sont pas étirées :
+leurs morceaux suivent les instruments avec lesquels elles ont été chantées. Le projet joue alors
+une copie recalée de la piste, écrite dans le dossier `recalées` ; un écart qui reste sous 10 ms
+est laissé tel quel. Cet étirement n'a jamais été réglé à l'oreille.
+
+- Aucune voix n'est étirée. Seul bouge ce qu'un creux profond du niveau sépare de ses voisins : des mots
   et des phrases, pas les syllabes d'une phrase tenue, qu'un glissement casserait. À l'intérieur
   d'une phrase, le temps de chaque note se règle dans Tessiture.
 - Un départ déjà à moins de 10 ms de sa ligne est laissé tel quel, et un départ plus loin que

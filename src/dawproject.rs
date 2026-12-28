@@ -44,6 +44,8 @@ pub struct Track {
     pub colour: &'static str,
     /// The file the sound is read from.
     pub source: PathBuf,
+    /// The file that is played in its place, if the sound was written again on the way.
+    pub sound: Option<PathBuf>,
     pub channels: usize,
     pub rate: u32,
     pub seconds: f64,
@@ -59,6 +61,13 @@ pub struct Track {
     pub pieces: Vec<Piece>,
     /// The plugins of the track, before its equaliser, in the order the sound goes through them.
     pub plugins: Vec<Plugin>,
+}
+
+impl Track {
+    /// The file the project plays for this track.
+    pub fn played(&self) -> &Path {
+        self.sound.as_deref().unwrap_or(&self.source)
+    }
 }
 
 /// A stretch of the file of a track, placed on the timeline. All in seconds.
@@ -436,7 +445,7 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool) -> String {
     for (index, track) in tracks.iter().enumerate() {
         let _ = writeln!(x, r#"      <Lanes track="{}" id="{}">"#, track_ids[index], ids.next());
         let file = if linked {
-            track.source.to_string_lossy().into_owned()
+            track.played().to_string_lossy().into_owned()
         } else {
             names[index].clone()
         };
@@ -468,7 +477,7 @@ pub fn write(path: &Path, tracks: &[Track], bpm: f64, linked: bool, title: &str,
     zip.add("metadata.xml", metadata_xml(title, comment).as_bytes())?;
     if !linked {
         for (track, name) in tracks.iter().zip(archive_names(tracks)) {
-            zip.add(&name, File::open(&track.source)?)?;
+            zip.add(&name, File::open(track.played())?)?;
         }
     }
     for (track, names) in tracks.iter().zip(preset_names(tracks)) {
@@ -488,6 +497,7 @@ mod tests {
             name: name.to_string(),
             colour: "#9a9a9a",
             source: PathBuf::from(format!("/stems/{name}.wav")),
+            sound: None,
             channels: 1,
             rate: 48_000,
             seconds: 30.0,

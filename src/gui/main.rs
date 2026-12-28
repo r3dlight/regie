@@ -1091,8 +1091,11 @@ impl App {
                             {
                                 let ui = &mut cell;
                                 ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-                                if track.bands.is_empty() && track.devices.is_empty() {
+                                if track.bands.is_empty() && track.devices.is_empty() && track.timed.is_none() {
                                     ui.label(dim("–"));
+                                }
+                                if let Some(said) = report::timing(lang, track).filter(|_| track.timed.is_some()) {
+                                    chip(ui, lang.pick("Recalée", "In time"), ACCENT, false).on_hover_text(said);
                                 }
                                 for device in &track.devices {
                                     chip(ui, device.name, GOOD, false)
@@ -1312,6 +1315,17 @@ impl App {
                 lang.pick(
                     "Jusqu'où les faders suivent le niveau des prises au fil du morceau. À 100 % : ±3 dB sur la voix, ±1,5 dB sur les autres pistes.",
                     "How far the faders follow the level of the takes along the song. At 100 %: ±3 dB on the vocal, ±1.5 dB on the other tracks.",
+                ),
+            );
+            changed |= share(
+                ui,
+                &mut self.options.tight,
+                1.0,
+                0.0,
+                lang.pick("Calage des instruments", "Instrument timing"),
+                lang.pick(
+                    "Là où les instruments s'écartent du clic au fil du morceau, ils y sont ramenés de cette part du chemin, par un léger étirement qui garde la hauteur et le jeu de chaque coup. Les voix les suivent. Le projet joue alors une copie recalée de la piste. 0 : rien n'est étiré.",
+                    "Where the instruments drift from the click along the song, they are brought back to it this share of the way, by a slight stretch that keeps the pitch and the feel of each stroke. The vocals go with them. The project then plays a copy of the track put back in time. 0: nothing is stretched.",
                 ),
             );
             changed |= share(
@@ -1743,7 +1757,7 @@ impl App {
                     "Tempo du morceau. Le son n'est pas étiré ; le tempo place l'automation et donne la grille du calage des voix, donc ne le changez pas ensuite dans l'hôte.",
                     "Tempo of the song. The sound is not stretched; the tempo places the automation and gives the grid the vocals are put on, so do not change it in the host afterwards.",
                 ));
-                if (tempo.drag_stopped() || tempo.lost_focus()) && self.options.align > 0.0 && self.bpm != self.mixed_bpm {
+                if (tempo.drag_stopped() || tempo.lost_focus()) && (self.options.align > 0.0 || self.options.tight > 0.0) && self.bpm != self.mixed_bpm {
                     self.changed(ui.ctx());
                 }
                 if self.project.is_none() {

@@ -26,6 +26,8 @@ Options
       --bpm <tempo>       tempo du morceau (120 par défaut) ; ne le changez pas ensuite dans l'hôte.
                           Donné, les voix sont calées sur la grille de ce tempo
       --align <%>         part du chemin que les voix font vers la grille (50 par défaut, 0 : aucun)
+      --tight <%>         part du chemin que les instruments qui s'écartent du clic font vers lui,
+                          par un léger étirement (100 par défaut, 0 : aucun)
       --grid 8|16         grille du calage : croches ou doubles croches (16 par défaut)
       --voice <style>     traitement des voix : naturel (par défaut), moderne, vintage, intime, parle
       --amount <%>        dose de ce traitement (100 par défaut, de 0 à 150)
@@ -71,6 +73,8 @@ Options
       --bpm <tempo>       tempo of the song (120 by default); do not change it in the host later.
                           When given, the vocals are put on the grid of that tempo
       --align <%>         share of the way the vocals go to the grid (50 by default, 0 for none)
+      --tight <%>         share of the way the instruments that drift from the click go back to
+                          it, by a slight stretch (100 by default, 0 for none)
       --grid 8|16         grid they are put on: eighth or sixteenth notes (16 by default)
       --voice <style>     treatment of the vocals: natural (the default), modern, vintage, intimate,
                           spoken
@@ -251,12 +255,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     )
                 })?);
             }
-            "--align" | "--amount" | "--tune" | "--ride-depth" => {
+            "--align" | "--amount" | "--tune" | "--ride-depth" | "--tight" => {
                 let share = number(arg, value(arg)?)? / 100.0;
                 let (slot, most, least) = match arg.as_str() {
                     "--align" => (&mut parsed.align, 1.0, 0.0),
                     "--amount" => (&mut parsed.options.amount, regie::chain::MOST, 0.0),
                     "--tune" => (&mut parsed.options.tune, 1.0, 0.0),
+                    "--tight" => (&mut parsed.options.tight, 1.0, 0.0),
                     _ => (&mut parsed.options.ride_depth, 2.0, 0.5),
                 };
                 if !(least..=most).contains(&share) {
@@ -434,6 +439,7 @@ fn run(args: &Args) -> Result<(), String> {
     let options = Options {
         bpm: args.bpm,
         align: if args.bpm_given { args.align } else { 0.0 },
+        tight: if args.bpm_given { args.options.tight } else { 0.0 },
         ..args.options
     };
     let mix = mix::mix(&sources, &options).map_err(|error| report::mix_error(lang, &error))?;

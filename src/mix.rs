@@ -15,6 +15,7 @@ use crate::filters::{Biquad, Coeffs};
 use crate::loudness::{self, lufs, Measure};
 use crate::roles::Role;
 use crate::spectrum::{self, db, BANDS};
+use crate::stretch::{self, Map};
 use crate::wav::{self, Audio, WavError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +50,9 @@ pub struct Options {
     pub align: f64,
     /// Lines of the grid in a beat: 2 for eighth notes, 4 for sixteenths.
     pub per_beat: u32,
+    /// How far the instruments are brought back to the grid where they drift from it along the
+    /// song, by a slight stretch: 0 for not at all, 1 for all the way. The voices go with them.
+    pub tight: f64,
     /// Whether the tracks go through the plugins they need, which are then written on them.
     pub plugins: bool,
     /// What is wanted of the voices, how much of it, and how far they are tuned to their scale
@@ -75,6 +79,7 @@ impl Default for Options {
             bpm: 120.0,
             align: 0.0,
             per_beat: 4,
+            tight: 0.0,
             plugins: false,
             voice: Style::Natural,
             amount: 1.0,
@@ -90,6 +95,7 @@ impl Options {
     pub fn assisted() -> Self {
         Self {
             align: 0.5,
+            tight: 1.0,
             plugins: chain::AVAILABLE,
             tune: 0.5,
             depth: true,
@@ -319,6 +325,9 @@ pub struct Track {
     pub remarks: Vec<Remark>,
     /// How the voice was cut and slid to the grid, if it was looked at.
     pub aligned: Option<Aligned>,
+    /// How the instrument was brought back to the grid, if it was: the project then plays the
+    /// sound as this map gives it, see [`stretch::render`].
+    pub timed: Option<Map>,
     /// The plugins of the track, set, in the order the sound goes through them; the equaliser
     /// comes after.
     pub devices: Vec<Device>,
@@ -577,7 +586,8 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
     };
     // What plays the rhythm says where the grid is.
     let mut starts = Vec::new();
-    if options.align > 0.0 && loudness.is_some() && !matches!(role, Role::Lead | Role::Backing) {
+    if (options.align > 0.0 || options.tight > 0.0) && loudness.is_some() && !matches!(role, Role::Lead | Role::Backing)
+    {
         let level = align::envelope(&align::mono(&audio.channels), audio.rate);
         starts = align::starts(&level)
             .iter()
@@ -601,6 +611,7 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         ride: Vec::new(),
         remarks,
         aligned: None,
+        timed: None,
         devices: Vec::new(),
         treated: None,
         starts,
@@ -1321,13 +1332,28 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
     let mut audio = load(&track.path)?;
     let mut track = track.clone();
     let mut changed = false;
-    if let Some(grid) = grid.filter(|grid| voice && grid.trusted()) {
-        let aligned = align::align(&align::mono(&audio.channels), audio.rate, grid, options.align);
+    // Where the instruments drift from the grid, they are brought back to it; a drift under what
+    // is heard as early or late is left alone.
+    let map = grid
+        .filter(|grid| options.tight > 0.0 && grid.trusted())
+        .and_then(|grid| Map::onto(grid, audio.seconds(), options.tight))
+        .filter(|map| {
+            let (least, most) = map.slides();
+            least.abs().max(most.abs()) > align::IN_TIME
+        });
+    if let Some(grid) = grid.filter(|grid| voice && grid.trusted() && (options.align > 0.0 || map.is_some())) {
+        // The voice is not stretched: its pieces go with the instruments it was sung against.
+        let follow = |seconds: f64| map.as_ref().map_or(0.0, |map| map.slide_at(seconds));
+        let aligned = align::align(&align::mono(&audio.channels), audio.rate, grid, options.align, &follow);
         if aligned.moved() {
             audio.channels = align::render(&audio.channels, &aligned);
             changed = true;
         }
         track.aligned = Some(aligned);
+    } else if let Some(map) = map.filter(|_| !voice) {
+        audio.channels = stretch::render(&audio.channels, audio.rate, &map);
+        track.timed = Some(map);
+        changed = true;
     }
     let mut tone = Vec::new();
     if options.plugins {
@@ -1404,7 +1430,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     }
     // Second pass, if asked: the voices are put on the grid that the other tracks play on, and
     // each track goes through the plugins it needs. From here on the tracks are what comes out.
-    let grid = (options.align > 0.0 && options.bpm > 0.0).then(|| {
+    let grid = ((options.align > 0.0 || options.tight > 0.0) && options.bpm > 0.0).then(|| {
         let played: Vec<(f64, f64)> = tracks.iter().flat_map(|track| track.starts.iter().copied()).collect();
         Grid::read(options.bpm, options.per_beat, &played)
     });

@@ -3,6 +3,7 @@
 use crate::dawproject;
 use crate::mix::Mix;
 use crate::report::{self, Lang};
+use crate::stretch;
 use crate::wav;
 use std::path::{Path, PathBuf};
 
@@ -25,8 +26,38 @@ pub fn default_folder(first_stem: &Path) -> PathBuf {
         .join("regie")
 }
 
-/// The tracks of a mix as the project file takes them. Silent tracks are left out.
-pub fn project_tracks(mix: &Mix) -> Vec<dawproject::Track> {
+/// Writes into `folder` the sound of the instruments that were brought back to the grid, as the
+/// project plays it, and returns for each the file it was read from and the one written.
+/// Nothing is written, and the folder is not made, if none was.
+pub fn timed(mix: &Mix, folder: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut written: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for track in &mix.tracks {
+        let Some(map) = track.timed.as_ref().filter(|_| track.loudness.is_some()) else {
+            continue;
+        };
+        std::fs::create_dir_all(folder).map_err(|error| failed(folder, error))?;
+        let stem = track
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut path = folder.join(format!("{stem}.wav"));
+        let mut number = 2;
+        while written.iter().any(|(_, other)| *other == path) {
+            path = folder.join(format!("{stem} ({number}).wav"));
+            number += 1;
+        }
+        let mut audio = wav::read(&track.path).map_err(|error| format!("{} : {error:?}", track.path.display()))?;
+        audio.channels = stretch::render(&audio.channels, audio.rate, map);
+        wav::write(&path, &audio).map_err(|error| failed(&path, error))?;
+        written.push((track.path.clone(), path));
+    }
+    Ok(written)
+}
+
+/// The tracks of a mix as the project file takes them. Silent tracks are left out. `timed` is
+/// what [`timed`] wrote: those files are played in place of the ones they were read from.
+pub fn project_tracks(mix: &Mix, timed: &[(PathBuf, PathBuf)]) -> Vec<dawproject::Track> {
     mix.tracks
         .iter()
         .filter(|track| track.loudness.is_some())
@@ -34,6 +65,10 @@ pub fn project_tracks(mix: &Mix) -> Vec<dawproject::Track> {
             name: track.name.clone(),
             colour: track.role.colour(),
             source: track.path.clone(),
+            sound: timed
+                .iter()
+                .find(|(source, _)| *source == track.path)
+                .map(|(_, written)| written.clone()),
             channels: track.channels,
             rate: track.rate,
             seconds: track.seconds,
@@ -100,7 +135,7 @@ pub fn write(
     lang: Lang,
 ) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(folder).map_err(|error| failed(folder, error))?;
-    let tracks = project_tracks(mix);
+    let tracks = project_tracks(mix, &timed(mix, &folder.join(lang.timed()))?);
     let project = folder.join(format!("{title}.dawproject"));
     let comment = lang.pick(
         "Mix proposé par Régie. Le rapport est à côté du projet.",
