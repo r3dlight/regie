@@ -100,6 +100,25 @@ pub fn hertz(frequency: f64) -> String {
     }
 }
 
+/// A range of frequencies, rounded as it is said: "80 Hz – 5 kHz".
+pub fn range(range: (f64, f64)) -> String {
+    let said = |frequency: f64| {
+        if frequency >= 1_000.0 {
+            let kilo = frequency / 1_000.0;
+            if kilo >= 10.0 || (kilo - kilo.round()).abs() < 0.05 {
+                format!("{kilo:.0} kHz")
+            } else {
+                format!("{kilo:.1} kHz")
+            }
+        } else if frequency >= 100.0 {
+            format!("{:.0} Hz", (frequency / 10.0).round() * 10.0)
+        } else {
+            format!("{:.0} Hz", (frequency / 5.0).round() * 5.0)
+        }
+    };
+    format!("{} – {}", said(range.0), said(range.1))
+}
+
 fn row(lang: Lang, track: &Track) -> [String; 8] {
     let high_pass = track.bands.iter().find_map(|band| match band {
         Band::HighPass { frequency } => Some(hertz(*frequency)),

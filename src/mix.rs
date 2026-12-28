@@ -623,7 +623,36 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
     Ok((track, audio))
 }
 
+/// A track holds sound in the bands that are within this of its strongest one, in decibels. A
+/// choice: what is further down is there, but is not what the track is heard for.
+pub const RANGE_UNDER: f32 = 20.0;
+
 impl Track {
+    /// The power of the track in each third of an octave over the whole song, filters in,
+    /// against its strongest band, in decibels: 0 for the strongest. Nothing for silence.
+    pub fn tones(&self) -> Option<[f32; BANDS]> {
+        let total = totals(&self.spectrum);
+        let most = total.iter().copied().fold(0.0, f64::max);
+        if most <= 0.0 {
+            return None;
+        }
+        let mut tones = [0.0f32; BANDS];
+        for (tone, power) in tones.iter_mut().zip(total) {
+            *tone = (10.0 * (power / most).max(1e-12).log10()) as f32;
+        }
+        Some(tones)
+    }
+
+    /// The range of frequencies the track holds sound in, in hertz: from the lower edge of the
+    /// lowest band within [`RANGE_UNDER`] of the strongest to the upper edge of the highest.
+    pub fn range(&self) -> Option<(f64, f64)> {
+        let tones = self.tones()?;
+        let held = |band: &usize| tones[*band] >= -RANGE_UNDER;
+        let (lowest, highest) = ((0..BANDS).find(held)?, (0..BANDS).rev().find(held)?);
+        let edge = 2f64.powf(1.0 / 6.0);
+        Some((spectrum::centre(lowest) / edge, spectrum::centre(highest) * edge))
+    }
+
     /// The sound of the track as the mix takes it: after its pieces and its plugins.
     fn sound(&self) -> Result<Arc<Audio>, MixError> {
         match &self.treated {

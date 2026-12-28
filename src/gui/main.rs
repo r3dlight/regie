@@ -19,15 +19,17 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const FACE: Color32 = Color32::from_rgb(23, 25, 31);
-const WELL: Color32 = Color32::from_rgb(14, 16, 21);
-const CARD: Color32 = Color32::from_rgb(31, 34, 42);
-const ROW_HOVER: Color32 = Color32::from_rgb(36, 40, 49);
-const LINE: Color32 = Color32::from_rgb(44, 48, 58);
-const TEXT: Color32 = Color32::from_rgb(226, 230, 238);
-const TEXT_DIM: Color32 = Color32::from_rgb(134, 143, 158);
-const BUTTON: Color32 = Color32::from_rgb(48, 53, 64);
-const BUTTON_HOVER: Color32 = Color32::from_rgb(63, 69, 83);
+/// The side of the window where the settings are.
+const PANEL: Color32 = Color32::from_rgb(21, 23, 30);
+const FACE: Color32 = Color32::from_rgb(17, 19, 24);
+const WELL: Color32 = Color32::from_rgb(10, 11, 15);
+const CARD: Color32 = Color32::from_rgb(27, 30, 38);
+const ROW_HOVER: Color32 = Color32::from_rgb(34, 38, 48);
+const LINE: Color32 = Color32::from_rgb(41, 45, 56);
+const TEXT: Color32 = Color32::from_rgb(233, 236, 243);
+const TEXT_DIM: Color32 = Color32::from_rgb(141, 149, 166);
+const BUTTON: Color32 = Color32::from_rgb(44, 49, 61);
+const BUTTON_HOVER: Color32 = Color32::from_rgb(58, 64, 79);
 const ACCENT: Color32 = Color32::from_rgb(84, 198, 226);
 const ACCENT_INK: Color32 = Color32::from_rgb(8, 30, 38);
 const GOOD: Color32 = Color32::from_rgb(126, 214, 140);
@@ -38,7 +40,10 @@ const BAD: Color32 = Color32::from_rgb(240, 84, 72);
 const ROLE_WIDTH: f32 = 152.0;
 const PAN_WIDTH: f32 = 88.0;
 const REMOVE_WIDTH: f32 = 26.0;
-const ROW_HEIGHT: f32 = 46.0;
+const TONES_WIDTH: f32 = 150.0;
+const ROW_HEIGHT: f32 = 54.0;
+/// Width of the settings beside the tracks.
+const SETTINGS_WIDTH: f32 = 318.0;
 /// How long the window says that what is heard has just changed.
 const SAID: Duration = Duration::from_secs(5);
 /// How far the arrow keys and the buttons beside the play button move in the song, in seconds.
@@ -56,7 +61,7 @@ struct Columns {
 
 impl Columns {
     fn for_width(width: f32) -> Self {
-        let free = (width - 14.0 - ROLE_WIDTH - PAN_WIDTH - REMOVE_WIDTH).max(540.0);
+        let free = (width - 14.0 - ROLE_WIDTH - PAN_WIDTH - TONES_WIDTH - REMOVE_WIDTH).max(540.0);
         let name = (free * 0.24).clamp(140.0, 340.0);
         let fader = (free * 0.2).clamp(140.0, 230.0);
         let filters = (free * 0.36).clamp(130.0, 460.0);
@@ -147,6 +152,10 @@ struct App {
     opened: u32,
     /// When the mix heard was last replaced by one made with new settings.
     applied: Option<Instant>,
+    /// Whether the remarks are folded away.
+    notes_folded: bool,
+    /// The spectrum of each track of the mix shown, and the range it holds sound in.
+    tones: Vec<Tones>,
 }
 
 impl App {
@@ -174,6 +183,8 @@ impl App {
             opening: None,
             opened: 0,
             applied: None,
+            notes_folded: false,
+            tones: Vec::new(),
         };
         if std::env::var("REGIE_DEMO").is_ok_and(|value| value == "1") {
             app.load_demo(&context.egui_ctx);
@@ -418,6 +429,11 @@ impl App {
                         Ok(mix) => {
                             let mix = Arc::new(mix);
                             self.peaks = [overview(&mix, false), overview(&mix, true)];
+                            self.tones = mix
+                                .tracks
+                                .iter()
+                                .filter_map(|track| Some((track.path.clone(), track.tones()?, track.range())))
+                                .collect();
                             // Said only when a mix was already there to be heard.
                             self.applied = self.mix.as_ref().map(|_| Instant::now());
                             self.player.load(Some(mix.clone()));
@@ -535,16 +551,88 @@ impl App {
     }
 }
 
+/// A name for the font of titles, buttons and figures that matter: a heavier cut of the text font.
+fn medium(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("medium".into()))
+}
+
+/// The fonts of the window: Fira Sans if the system has it, otherwise what it has that is close,
+/// otherwise those of egui.
+fn fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut load = |name: &str, paths: &[&str]| -> bool {
+        let Some(bytes) = paths.iter().find_map(|path| std::fs::read(path).ok()) else {
+            return false;
+        };
+        fonts
+            .font_data
+            .insert(name.to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+        true
+    };
+    let text = load(
+        "text",
+        &[
+            "/usr/share/fonts/opentype/fira/FiraSans-Regular.otf",
+            "/usr/share/fonts/truetype/lato/Lato-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ],
+    );
+    let heavy = load(
+        "heavy",
+        &[
+            "/usr/share/fonts/opentype/fira/FiraSans-Medium.otf",
+            "/usr/share/fonts/truetype/lato/Lato-Semibold.ttf",
+        ],
+    );
+    let figures = load(
+        "figures",
+        &[
+            "/usr/share/fonts/opentype/fira/FiraMono-Regular.otf",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        ],
+    );
+    let mut proportional = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    if text {
+        proportional.insert(0, "text".to_string());
+    }
+    let mut titles = proportional.clone();
+    if heavy {
+        titles.insert(0, "heavy".to_string());
+    }
+    fonts.families.insert(egui::FontFamily::Proportional, proportional);
+    fonts.families.insert(egui::FontFamily::Name("medium".into()), titles);
+    if figures {
+        if let Some(monospace) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            monospace.insert(0, "figures".to_string());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn style(ctx: &egui::Context) {
+    fonts(ctx);
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = FACE;
     style.visuals.window_fill = CARD;
+    style.visuals.window_stroke = Stroke::new(1.0_f32, LINE);
+    style.visuals.window_corner_radius = 10.0.into();
+    style.visuals.menu_corner_radius = 10.0.into();
     style.visuals.extreme_bg_color = WELL;
     style.visuals.override_text_color = Some(TEXT);
-    style.visuals.selection.bg_fill = mixed(CARD, ACCENT, 0.45);
+    style.visuals.selection.bg_fill = mixed(CARD, ACCENT, 0.4);
     style.visuals.selection.stroke = Stroke::new(1.0_f32, TEXT);
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
+    style.visuals.popup_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(120),
+    };
     for (widgets, fill) in [
         (&mut style.visuals.widgets.inactive, BUTTON),
         (&mut style.visuals.widgets.hovered, BUTTON_HOVER),
@@ -555,21 +643,32 @@ fn style(ctx: &egui::Context) {
         widgets.weak_bg_fill = fill;
         widgets.bg_stroke = Stroke::NONE;
         widgets.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        widgets.corner_radius = 6.0.into();
+        widgets.corner_radius = 8.0.into();
         widgets.expansion = 0.0;
     }
     style.spacing.item_spacing = vec2(8.0, 8.0);
-    style.spacing.button_padding = vec2(12.0, 6.0);
-    style.spacing.interact_size.y = 28.0;
+    style.spacing.button_padding = vec2(13.0, 7.0);
+    style.spacing.interact_size.y = 30.0;
     style.spacing.combo_width = ROLE_WIDTH - 12.0;
-    style.spacing.slider_width = 150.0;
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.dormant_background_opacity = 0.0;
+    style.spacing.scroll.active_background_opacity = 0.0;
+    style.spacing.scroll.dormant_handle_opacity = 0.35;
+    style.interaction.tooltip_delay = 0.35;
     for (text_style, size) in [
-        (egui::TextStyle::Body, 14.0),
-        (egui::TextStyle::Button, 14.0),
-        (egui::TextStyle::Small, 11.5),
+        (egui::TextStyle::Body, 14.5),
+        (egui::TextStyle::Button, 14.5),
+        (egui::TextStyle::Small, 12.0),
         (egui::TextStyle::Heading, 21.0),
+        (egui::TextStyle::Monospace, 13.0),
     ] {
-        style.text_styles.insert(text_style, FontId::proportional(size));
+        let family = if text_style == egui::TextStyle::Monospace {
+            egui::FontFamily::Monospace
+        } else {
+            egui::FontFamily::Proportional
+        };
+        style.text_styles.insert(text_style, FontId::new(size, family));
     }
     ctx.set_style(style);
 }
@@ -580,28 +679,361 @@ fn plain(text: String) -> String {
 }
 
 fn dim(text: impl Into<String>) -> RichText {
-    RichText::new(text).color(TEXT_DIM).size(12.0)
+    RichText::new(text).color(TEXT_DIM).size(12.5)
+}
+
+/// A title in small capitals, over a group of settings or a column.
+fn caps(text: &str) -> RichText {
+    RichText::new(text.to_uppercase())
+        .font(medium(11.0))
+        .extra_letter_spacing(0.9)
+        .color(TEXT_DIM)
+}
+
+/// The box a group of things sits in.
+fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD)
+        .corner_radius(10.0)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .inner_margin(egui::Margin::symmetric(14, 12))
 }
 
 fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(ACCENT_INK).strong()).fill(ACCENT)
+    egui::Button::new(RichText::new(text).font(medium(14.5)).color(ACCENT_INK)).fill(ACCENT)
 }
 
-/// A choice between a few words, side by side. Returns the one clicked.
-fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)]) -> Option<T> {
-    let mut clicked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for (value, label) in choices {
-            let chosen = *value == current;
-            let text = RichText::new(*label).color(if chosen { ACCENT_INK } else { TEXT });
-            let button = egui::Button::new(text).fill(if chosen { ACCENT } else { BUTTON });
-            if ui.add(button).clicked() && !chosen {
-                clicked = Some(*value);
+/// A button that only shows its box under the pointer.
+fn ghost(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(TEXT_DIM)).fill(Color32::TRANSPARENT)
+}
+
+/// The mark of Régie: three faders, and the line of an automation through their caps.
+/// Drawn in a square; the same drawing as `packaging/regie.svg`, on its grid of 64.
+fn logo(ui: &mut Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    let unit = size / 64.0;
+    let at = |x: f32, y: f32| rect.min + vec2(x, y) * unit;
+    painter.rect_filled(rect, 15.0 * unit, Color32::from_rgb(21, 26, 36));
+    painter.rect_stroke(
+        rect,
+        15.0 * unit,
+        Stroke::new(1.0_f32, Color32::from_rgb(49, 58, 76)),
+        StrokeKind::Inside,
+    );
+    for x in LOGO_SLOTS {
+        painter.line_segment(
+            [at(x, 15.0), at(x, 49.0)],
+            Stroke::new(3.5 * unit, Color32::from_rgb(47, 54, 68)),
+        );
+    }
+    let curve: Vec<Pos2> = logo_curve().into_iter().map(|(x, y)| at(x, y)).collect();
+    painter.add(Shape::line(
+        curve,
+        Stroke::new(2.0 * unit, mixed(Color32::from_rgb(21, 26, 36), ACCENT, 0.6)),
+    ));
+    for (index, (x, y)) in LOGO_SLOTS.into_iter().zip(LOGO_CAPS).enumerate() {
+        let cap = Rect::from_center_size(at(x, y), vec2(15.0, 8.0) * unit);
+        painter.rect_filled(cap, 3.0 * unit, if index == 1 { ACCENT } else { TEXT });
+    }
+}
+
+/// Where the three faders of the mark stand, and how high their caps are, on a grid of 64.
+const LOGO_SLOTS: [f32; 3] = [18.0, 32.0, 46.0];
+const LOGO_CAPS: [f32; 3] = [38.0, 22.0, 31.0];
+
+/// The line through the caps of the mark, from edge to edge, as points on a grid of 64.
+fn logo_curve() -> Vec<(f32, f32)> {
+    let through = [
+        (4.0f32, 43.0f32),
+        (18.0, 38.0),
+        (32.0, 22.0),
+        (46.0, 31.0),
+        (60.0, 25.0),
+    ];
+    let mut points = Vec::new();
+    for index in 0..through.len() - 1 {
+        let (p0, p1, p2, p3) = (
+            through[index.saturating_sub(1)],
+            through[index],
+            through[index + 1],
+            through[(index + 2).min(through.len() - 1)],
+        );
+        for step in 0..12 {
+            let t = step as f32 / 12.0;
+            // A spline that goes through its points (Catmull and Rom).
+            let blend = |a: f32, b: f32, c: f32, d: f32| {
+                0.5 * (2.0 * b
+                    + (c - a) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t
+                    + (3.0 * b - a - 3.0 * c + d) * t * t * t)
+            };
+            points.push((blend(p0.0, p1.0, p2.0, p3.0), blend(p0.1, p1.1, p2.1, p3.1)));
+        }
+    }
+    points.push(through[through.len() - 1]);
+    points
+}
+
+/// The mark as the picture of the window, for the desktops that show one.
+fn icon() -> egui::IconData {
+    const SIZE: usize = 128;
+    const FINE: usize = 3;
+    let unit = SIZE as f32 / 64.0;
+    // How far a point is inside a box with round corners: positive inside.
+    let inside = |x: f32, y: f32, centre: (f32, f32), half: (f32, f32), round: f32| -> f32 {
+        let (dx, dy) = (
+            (x - centre.0).abs() - half.0 + round,
+            (y - centre.1).abs() - half.1 + round,
+        );
+        round - (dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0))
+    };
+    let curve = logo_curve();
+    let to_curve = |x: f32, y: f32| -> f32 {
+        curve
+            .windows(2)
+            .map(|pair| {
+                let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+                let (ux, uy) = (bx - ax, by - ay);
+                let along = (((x - ax) * ux + (y - ay) * uy) / (ux * ux + uy * uy).max(1e-6)).clamp(0.0, 1.0);
+                (x - ax - ux * along).hypot(y - ay - uy * along)
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let colour = |x: f32, y: f32| -> [f32; 4] {
+        if inside(x, y, (32.0, 32.0), (32.0, 32.0), 15.0) < 0.0 {
+            return [0.0; 4];
+        }
+        for (index, (slot, cap)) in LOGO_SLOTS.into_iter().zip(LOGO_CAPS).enumerate() {
+            if inside(x, y, (slot, cap), (7.5, 4.0), 3.0) >= 0.0 {
+                return if index == 1 {
+                    [84.0, 198.0, 226.0, 255.0]
+                } else {
+                    [232.0, 235.0, 242.0, 255.0]
+                };
             }
         }
-    });
+        if to_curve(x, y) <= 1.0 {
+            return [59.0, 129.0, 150.0, 255.0];
+        }
+        if LOGO_SLOTS
+            .into_iter()
+            .any(|slot| inside(x, y, (slot, 32.0), (1.75, 18.75), 1.75) >= 0.0)
+        {
+            return [47.0, 54.0, 68.0, 255.0];
+        }
+        if inside(x, y, (32.0, 32.0), (31.3, 31.3), 14.3) < 0.0 {
+            return [49.0, 58.0, 76.0, 255.0];
+        }
+        [21.0, 26.0, 36.0, 255.0]
+    };
+    let mut rgba = Vec::with_capacity(SIZE * SIZE * 4);
+    for row in 0..SIZE {
+        for column in 0..SIZE {
+            let mut sum = [0.0f32; 4];
+            for fine in 0..FINE * FINE {
+                let x = (column as f32 + ((fine % FINE) as f32 + 0.5) / FINE as f32) / unit;
+                let y = (row as f32 + ((fine / FINE) as f32 + 0.5) / FINE as f32) / unit;
+                let sample = colour(x, y);
+                // Colours weigh by how much of the point they cover.
+                for (total, value) in sum.iter_mut().zip([
+                    sample[0] * sample[3] / 255.0,
+                    sample[1] * sample[3] / 255.0,
+                    sample[2] * sample[3] / 255.0,
+                    sample[3],
+                ]) {
+                    *total += value;
+                }
+            }
+            let count = (FINE * FINE) as f32;
+            let alpha = sum[3] / count;
+            for value in &sum[..3] {
+                rgba.push(if alpha > 0.0 {
+                    (value / count * 255.0 / alpha).round() as u8
+                } else {
+                    0
+                });
+            }
+            rgba.push(alpha.round() as u8);
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: SIZE as u32,
+        height: SIZE as u32,
+    }
+}
+
+/// A choice between a few words, side by side in one box. Returns the one clicked.
+fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)]) -> Option<T> {
+    let (pad, height, gap) = (11.0, 27.0, 2.0);
+    let galleys: Vec<_> = choices
+        .iter()
+        .map(|(value, label)| {
+            let (font, ink) = if *value == current {
+                (medium(13.5), ACCENT_INK)
+            } else {
+                (FontId::proportional(13.5), TEXT_DIM)
+            };
+            ui.painter().layout_no_wrap(label.to_string(), font, ink)
+        })
+        .collect();
+    let width: f32 = galleys.iter().map(|galley| galley.size().x + 2.0 * pad).sum::<f32>()
+        + gap * (choices.len().saturating_sub(1)) as f32
+        + 2.0 * gap;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height + 2.0 * gap), Sense::click());
+    let pointer = response.hover_pos();
+    ui.painter().rect_filled(rect, 9.0, WELL);
+    let mut clicked = None;
+    let mut left = rect.left() + gap;
+    for ((value, _), galley) in choices.iter().zip(galleys) {
+        let part = Rect::from_min_size(pos2(left, rect.top() + gap), vec2(galley.size().x + 2.0 * pad, height));
+        left = part.right() + gap;
+        let chosen = *value == current;
+        let under = pointer.is_some_and(|pointer| part.contains(pointer));
+        if chosen {
+            ui.painter().rect_filled(part, 7.0, ACCENT);
+        } else if under {
+            ui.painter().rect_filled(part, 7.0, BUTTON);
+        }
+        let ink = if chosen { ACCENT_INK } else { TEXT_DIM };
+        ui.painter().galley(part.center() - galley.size() * 0.5, galley, ink);
+        if under && !chosen && response.clicked() {
+            clicked = Some(*value);
+        }
+    }
     clicked
+}
+
+/// A switch, on or off.
+fn switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let how = ui.ctx().animate_bool_responsive(response.id, *on);
+    let lit = if ui.is_enabled() { ACCENT } else { BUTTON_HOVER };
+    let fill = mixed(if response.hovered() { BUTTON_HOVER } else { BUTTON }, lit, how);
+    ui.painter().rect_filled(rect, 10.0, fill);
+    let x = rect.left() + 10.0 + (rect.width() - 20.0) * how;
+    ui.painter()
+        .circle_filled(pos2(x, rect.center().y), 7.0, mixed(TEXT_DIM, Color32::WHITE, how));
+    response
+}
+
+/// A setting that is on or off: its name, and its switch at the end of the line.
+fn toggle(ui: &mut Ui, lang: Lang, on: &mut bool, text: &str, help: &Help) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(26.0);
+        let ink = if *on { TEXT } else { TEXT_DIM };
+        let label = ui.add(egui::Label::new(RichText::new(text).size(14.0).color(ink)).sense(Sense::click()));
+        let label = explain(label, lang, text, help);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            changed |= explain(switch(ui, on), lang, text, help).changed();
+        });
+        if label.clicked() {
+            *on = !*on;
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// A setting with its control at the end of the line.
+fn row(ui: &mut Ui, lang: Lang, text: &str, help: &Help, control: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        let label = ui.add(egui::Label::new(RichText::new(text).size(14.0)).sense(Sense::hover()));
+        explain(label, lang, text, help);
+        ui.with_layout(Layout::right_to_left(Align::Center), control);
+    });
+}
+
+/// A setting on a scale: its name and its value on a line, the scale under them. The value
+/// follows the pointer; the answer is true once it is let go, so that the mix is worked out once.
+fn slide(
+    ui: &mut Ui,
+    lang: Lang,
+    text: &str,
+    help: &Help,
+    value: &mut f64,
+    (least, most): (f64, f64),
+    step: f64,
+    shown: impl Fn(f64) -> String,
+) -> bool {
+    let mut settled = false;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.horizontal(|ui| {
+            let label = ui.add(egui::Label::new(RichText::new(text).size(14.0)).sense(Sense::hover()));
+            explain(label, lang, text, help);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(shown(*value)).font(FontId::monospace(12.5)).color(ACCENT));
+            });
+        });
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click_and_drag());
+        let line = Rect::from_min_max(
+            pos2(rect.left() + 8.0, rect.center().y - 2.0),
+            pos2(rect.right() - 8.0, rect.center().y + 2.0),
+        );
+        if response.is_pointer_button_down_on() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let share = ((pointer.x - line.left()) / line.width()).clamp(0.0, 1.0) as f64;
+                let wanted = least + share * (most - least);
+                *value = ((wanted / step).round() * step).clamp(least, most);
+            }
+        }
+        settled = response.drag_stopped() || response.clicked();
+        let share = ((*value - least) / (most - least)).clamp(0.0, 1.0) as f32;
+        let knob = pos2(line.left() + line.width() * share, line.center().y);
+        let held = response.hovered() || response.is_pointer_button_down_on();
+        let painter = ui.painter();
+        painter.rect_filled(line, 2.0, WELL);
+        painter.rect_filled(
+            Rect::from_min_max(line.min, pos2(knob.x, line.bottom())),
+            2.0,
+            mixed(CARD, ACCENT, if held { 0.95 } else { 0.7 }),
+        );
+        if held {
+            painter.circle_filled(knob, 11.0, mixed(CARD, ACCENT, 0.22));
+        }
+        painter.circle_filled(knob, 6.5, TEXT);
+        explain(response, lang, text, help);
+    });
+    settled
+}
+
+/// What a setting does, and what it is good for: said under the pointer.
+struct Help {
+    what: &'static str,
+    why: &'static str,
+}
+
+impl Help {
+    fn new(lang: Lang, what: (&'static str, &'static str), why: (&'static str, &'static str)) -> Help {
+        Help {
+            what: lang.pick(what.0, what.1),
+            why: lang.pick(why.0, why.1),
+        }
+    }
+}
+
+/// Shows the help of a setting when the pointer rests on it.
+fn explain(response: egui::Response, lang: Lang, title: &str, help: &Help) -> egui::Response {
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(360.0);
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.label(RichText::new(title).font(medium(14.5)).color(TEXT));
+        ui.label(RichText::new(help.what).size(13.5).color(mixed(TEXT, TEXT_DIM, 0.25)));
+        if !help.why.is_empty() {
+            ui.add_space(3.0);
+            ui.label(caps(lang.pick("À quoi ça sert", "What it is for")).color(ACCENT));
+            ui.label(RichText::new(help.why).size(13.5).color(TEXT));
+        }
+    })
 }
 
 /// A small label in a rounded box, for a filter or a cut. A high-pass filter gets a drawing of
@@ -712,6 +1144,56 @@ fn pan(ui: &mut Ui, lang: Lang, pan: f64, given: bool, tint: Color32) -> Option<
     asked
 }
 
+/// The file of a track, its spectrum by thirds of an octave (decibels under its strongest band)
+/// and the range of frequencies it holds sound in.
+type Tones = (PathBuf, [f32; regie::spectrum::BANDS], Option<(f64, f64)>);
+
+/// Where a track holds sound, from the lows on the left to the highs on the right: its spectrum
+/// by thirds of an octave, lit where it counts, and the range in figures under it.
+fn tones(ui: &mut Ui, lang: Lang, held: Option<(&[f32; regie::spectrum::BANDS], Option<(f64, f64)>)>, tint: Color32) {
+    let (rect, response) = ui.allocate_exact_size(vec2(TONES_WIDTH, ROW_HEIGHT), Sense::hover());
+    let Some((tones, range)) = held else { return };
+    let graph = Rect::from_min_max(
+        pos2(rect.left(), rect.top() + 8.0),
+        pos2(rect.right() - 16.0, rect.top() + 31.0),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(graph, 4.0, WELL);
+    let inner = graph.shrink2(vec2(3.0, 2.0));
+    let width = inner.width() / tones.len() as f32;
+    // What is shown of the way down from the strongest band, in decibels.
+    let depth = 40.0;
+    for (band, tone) in tones.iter().enumerate() {
+        let height = ((depth + tone) / depth).clamp(0.0, 1.0) * inner.height();
+        if height < 0.5 {
+            continue;
+        }
+        let x = inner.left() + (band as f32 + 0.5) * width;
+        let ink = if *tone >= -mix::RANGE_UNDER {
+            mixed(CARD, tint, 0.9)
+        } else {
+            mixed(WELL, tint, 0.3)
+        };
+        painter.line_segment(
+            [pos2(x, inner.bottom()), pos2(x, inner.bottom() - height)],
+            Stroke::new((width - 1.0).max(1.0), ink),
+        );
+    }
+    if let Some(range) = range {
+        painter.text(
+            pos2(graph.left() + 1.0, rect.bottom() - 6.0),
+            Align2::LEFT_BOTTOM,
+            report::range(range),
+            FontId::proportional(11.5),
+            TEXT_DIM,
+        );
+    }
+    response.on_hover_text(lang.pick(
+        "Où la piste a du son, des graves (25 Hz, à gauche) aux aigus (16 kHz, à droite), par tiers d'octave, filtres compris. Les barres claires et les chiffres donnent la plage utile : les bandes à moins de 20 dB de la plus forte.",
+        "Where the track holds sound, from the lows (25 Hz, on the left) to the highs (16 kHz, on the right), by thirds of an octave, filters in. The bright bars and the figures give the range that counts: the bands within 20 dB of the strongest.",
+    ));
+}
+
 /// The moves of a fader over the song, with the place the playback is at.
 fn ride(
     ui: &mut Ui,
@@ -783,37 +1265,73 @@ fn round(ui: &mut Ui, size: f32, fill: Color32, draw: impl FnOnce(&egui::Painter
 }
 
 impl App {
+    /// What is open: the name of the project, or of the folder of the stems.
+    fn title(&self) -> Option<(String, String)> {
+        let count = self.sources.len();
+        let tracks = match self.lang {
+            Lang::Fr => format!("{count} piste{}", if count > 1 { "s" } else { "" }),
+            Lang::En => format!("{count} track{}", if count > 1 { "s" } else { "" }),
+        };
+        if let Some(project) = &self.project {
+            let name = project
+                .path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            return Some((
+                name,
+                format!("{} · {tracks}", self.t("projet Bitwig", "Bitwig project")),
+            ));
+        }
+        let first = self.sources.first()?;
+        Some((output::title(&first.path), tracks))
+    }
+
     fn top(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Régie").size(22.0).strong());
-            ui.add_space(6.0);
-            ui.label(
-                dim(self.t(
-                    "propose un mix à partir des pistes d'un morceau",
-                    "proposes a mix from the stems of a song",
-                ))
-                .size(13.0),
-            );
+            ui.spacing_mut().item_spacing.x = 10.0;
+            logo(ui, 32.0);
+            ui.label(RichText::new("Régie").font(medium(21.0)));
+            match self.title() {
+                Some((name, what)) => {
+                    ui.label(RichText::new("/").size(18.0).color(LINE));
+                    ui.label(RichText::new(name).size(16.0));
+                    chip(ui, &what, TEXT_DIM, false);
+                }
+                None => {
+                    ui.label(dim(self.t("assistant de mixage", "mix assistant")).size(13.5));
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(lang) = segmented(ui, self.lang, &[(Lang::En, "EN"), (Lang::Fr, "FR")]) {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(lang) = segmented(ui, self.lang, &[(Lang::Fr, "FR"), (Lang::En, "EN")]) {
                     self.lang = lang;
                     self.written = None;
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 let busy = self.picking.is_some();
                 if ui
                     .add_enabled(!busy, primary(self.t("Ouvrir un dossier…", "Open a folder…")))
+                    .on_hover_text(self.t(
+                        "Un dossier de pistes WAV, ou le dossier d'un projet Bitwig exporté en DAWproject.",
+                        "A folder of WAV stems, or the folder of a Bitwig project exported as DAWproject.",
+                    ))
                     .clicked()
                 {
                     self.pick(ui.ctx(), true);
                 }
                 if ui
                     .add_enabled(!busy, egui::Button::new(self.t("Ajouter des fichiers…", "Add files…")))
+                    .on_hover_text(self.t(
+                        "Des fichiers WAV à ajouter aux pistes, ou un fichier .dawproject.",
+                        "WAV files to add to the tracks, or a .dawproject file.",
+                    ))
                     .clicked()
                 {
                     self.pick(ui.ctx(), false);
                 }
-                if !self.sources.is_empty() && ui.button(self.t("Tout retirer", "Remove all")).clicked() {
+                if !self.sources.is_empty() && ui.add(ghost(self.t("Tout retirer", "Remove all"))).clicked() {
                     self.close();
                     self.sources.clear();
                     self.folder = None;
@@ -823,13 +1341,14 @@ impl App {
         });
     }
 
+    /// Nothing is open yet: where to drop the stems or the project, and the two ways in.
     fn empty(&mut self, ui: &mut Ui, hovering: bool) {
         let area = ui.available_rect_before_wrap();
-        let zone = Rect::from_center_size(area.center(), vec2(area.width().min(640.0), area.height().min(330.0)));
+        let zone = Rect::from_center_size(area.center(), vec2(area.width().min(760.0), area.height().min(430.0)));
         let edge = if hovering { ACCENT } else { LINE };
         ui.painter()
-            .rect_filled(zone, 14.0, if hovering { mixed(CARD, ACCENT, 0.08) } else { CARD });
-        let inner = zone.shrink(10.0);
+            .rect_filled(zone, 18.0, if hovering { mixed(CARD, ACCENT, 0.08) } else { CARD });
+        let inner = zone.shrink(12.0);
         let corners = [
             inner.left_top(),
             inner.right_top(),
@@ -839,107 +1358,142 @@ impl App {
         ];
         ui.painter()
             .extend(Shape::dashed_line(&corners, Stroke::new(1.5_f32, edge), 8.0, 6.0));
-        // Three faders, as a sign of what goes here.
-        let sign = pos2(zone.center().x, zone.top() + 78.0);
-        for (index, height) in [(-1.0f32, 0.35f32), (0.0, 0.7), (1.0, 0.5)] {
-            let x = sign.x + index * 26.0;
-            ui.painter().line_segment(
-                [pos2(x, sign.y - 26.0), pos2(x, sign.y + 26.0)],
-                Stroke::new(3.0_f32, LINE),
-            );
-            let knob = Rect::from_center_size(pos2(x, sign.y + 26.0 - 52.0 * height), vec2(18.0, 9.0));
-            ui.painter()
-                .rect_filled(knob, 3.0, if hovering { ACCENT } else { TEXT_DIM });
-        }
-        let mut child = ui.new_child(
-            egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(zone.left(), zone.top() + 126.0), zone.max)),
-        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(
+            pos2(zone.left() + 60.0, zone.top() + 48.0),
+            zone.max - vec2(60.0, 0.0),
+        )));
         child.vertical_centered(|ui| {
-            ui.label(RichText::new(self.t("Déposez ici le dossier des pistes", "Drop the folder of stems here")).size(20.0).strong());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            logo(ui, 76.0);
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(self.t("Déposez ici les pistes de votre morceau", "Drop the tracks of your song here"))
+                    .font(medium(25.0)),
+            );
             ui.add_space(2.0);
-            ui.label(dim(self.t(
-                "Un fichier WAV par piste, tous exportés depuis le même point. Le nom du fichier dit ce qu'il contient : voix, basse, kick, guitare…",
-                "One WAV file per track, all exported from the same point. The name of the file says what it holds: vocal, bass, kick, guitar…",
+            ui.label(RichText::new(self.t(
+                "Un dossier de fichiers WAV, un par piste, tous exportés depuis le même point. Le nom du fichier dit ce qu'il contient : voix, basse, kick, guitare…",
+                "A folder of WAV files, one per track, all exported from the same point. The name of the file says what it holds: vocal, bass, kick, guitar…",
             ))
-            .size(13.0));
-            ui.label(dim(self.t(
-                "Ou un projet Bitwig Studio exporté en DAWproject (File › Export Project…) : le fichier, ou le dossier où il se trouve.",
-                "Or a Bitwig Studio project exported as DAWproject (File › Export Project…): the file, or the folder it is in.",
+            .size(14.5)
+            .color(TEXT_DIM));
+            ui.label(RichText::new(self.t(
+                "Ou le dossier d'un projet Bitwig Studio exporté en DAWproject (File › Export Project…) : il sera remixé de zéro, sans toucher à l'original.",
+                "Or the folder of a Bitwig Studio project exported as DAWproject (File › Export Project…): it is mixed again from scratch, and the original is not touched.",
             ))
-            .size(13.0));
-            ui.add_space(14.0);
+            .size(14.5)
+            .color(TEXT_DIM));
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
-                let width = 190.0 * 2.0 + 8.0;
+                let width = 210.0 * 2.0 + 10.0;
+                ui.spacing_mut().item_spacing.x = 10.0;
                 ui.add_space((ui.available_width() - width) * 0.5);
                 let busy = self.picking.is_some();
-                if ui.add_enabled(!busy, primary(self.t("Ouvrir un dossier…", "Open a folder…")).min_size(vec2(190.0, 34.0))).clicked() {
+                if ui.add_enabled(!busy, primary(self.t("Ouvrir un dossier…", "Open a folder…")).min_size(vec2(210.0, 42.0))).clicked() {
                     self.pick(ui.ctx(), true);
                 }
-                let trial = egui::Button::new(self.t("Morceau d'essai", "Trial song")).min_size(vec2(190.0, 34.0));
-                if ui.add(trial).on_hover_text(self.t("Neuf pistes synthétiques, mal équilibrées exprès.", "Nine synthetic tracks, badly balanced on purpose.")).clicked() {
+                let trial = egui::Button::new(self.t("Morceau d'essai", "Trial song")).min_size(vec2(210.0, 42.0));
+                if ui.add(trial).on_hover_text(self.t("Neuf pistes synthétiques, mal équilibrées exprès, pour voir ce que fait Régie.", "Nine synthetic tracks, badly balanced on purpose, to see what Régie does.")).clicked() {
                     self.load_demo(ui.ctx());
                 }
             });
+            ui.add_space(10.0);
+            ui.label(dim(self.t(
+                "Espace : lecture · Tab : avant / après · ← → : se déplacer · Ctrl + / − : taille de l'affichage",
+                "Space: play · Tab: before / after · ← →: move · Ctrl + / −: size of the display",
+            )));
         });
     }
 
-    /// Which project the tracks come from, and what becomes of its other tracks.
-    fn project_line(&self, ui: &mut Ui) {
-        let Some(project) = &self.project else { return };
+    /// What the person who mixes should know before listening: what becomes of the project, and
+    /// what the mix found. One box, which folds.
+    fn notices(&mut self, ui: &mut Ui, mix: Option<&Mix>) {
         let lang = self.lang;
-        let name = project.path.file_name().unwrap_or_default().to_string_lossy();
-        let left: Vec<String> = project
-            .session
-            .entries
-            .iter()
-            .filter(|entry| entry.standing != Standing::Mixed)
-            .map(|entry| format!("{} ({})", entry.name, entry.standing.text(lang)))
-            .collect();
-        egui::Frame::new()
-            .fill(CARD)
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(14, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(self.t("Projet", "Project")).color(TEXT_DIM).size(12.0));
-                    ui.label(RichText::new(name).strong())
-                        .on_hover_text(project.path.display().to_string());
-                    ui.label(dim(self.t(
-                        "remixé de zéro ; l'original n'est pas touché, le mix s'écrit dans un dossier à part.",
-                        "mixed again from scratch; the original is not touched, the mix goes to a folder of its own.",
-                    )));
+        let mut lines: Vec<(Color32, String)> = Vec::new();
+        if let Some(project) = &self.project {
+            lines.push((
+                ACCENT,
+                self.t(
+                    "Projet remixé de zéro : l'original n'est pas touché, le mix s'écrit dans un dossier à part.",
+                    "Project mixed again from scratch: the original is not touched, the mix goes to a folder of its own.",
+                )
+                .to_string(),
+            ));
+            let left: Vec<String> = project
+                .session
+                .entries
+                .iter()
+                .filter(|entry| entry.standing != Standing::Mixed)
+                .map(|entry| format!("{} ({})", entry.name, entry.standing.text(lang)))
+                .collect();
+            if !left.is_empty() {
+                lines.push((
+                    ACCENT,
+                    format!(
+                        "{} {}",
+                        self.t("Pistes gardées telles quelles :", "Tracks kept as they are:"),
+                        left.join(" · ")
+                    ),
+                ));
+            }
+            if let Some(host) = &project.stale {
+                let host = host.file_name().unwrap_or_default().to_string_lossy();
+                lines.push((
+                    WARN,
+                    match lang {
+                        Lang::Fr => format!(
+                            "{host} a été enregistré après cet export : s'il a changé depuis, exportez-le de nouveau (File › Export Project…) et rouvrez le dossier."
+                        ),
+                        Lang::En => format!(
+                            "{host} was saved after this export: if it has changed since, export it again (File › Export Project…) and open the folder again."
+                        ),
+                    },
+                ));
+            }
+        }
+        if let Some(mix) = mix {
+            lines.extend(report::warnings(lang, mix).into_iter().map(|warning| (WARN, warning)));
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let warnings = lines.iter().filter(|(tint, _)| *tint == WARN).count();
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.label(caps(self.t("Remarques", "Remarks")));
+                chip(
+                    ui,
+                    &lines.len().to_string(),
+                    if warnings > 0 { WARN } else { ACCENT },
+                    false,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let word = if self.notes_folded {
+                        self.t("Afficher", "Show")
+                    } else {
+                        self.t("Masquer", "Hide")
+                    };
+                    ui.spacing_mut().button_padding = vec2(8.0, 2.0);
+                    if ui.add(ghost(word)).clicked() {
+                        self.notes_folded = !self.notes_folded;
+                    }
                 });
-                if !left.is_empty() {
-                    ui.add(
-                        egui::Label::new(dim(format!(
-                            "{} {}",
-                            self.t("Pistes gardées telles quelles :", "Tracks kept as they are:"),
-                            left.join(" · ")
-                        )))
-                        .wrap(),
-                    );
-                }
-                if let Some(host) = &project.stale {
-                    let host = host.file_name().unwrap_or_default().to_string_lossy();
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(match lang {
-                                Lang::Fr => format!(
-                                    "{host} a été enregistré après cet export : s'il a changé depuis, exportez-le de nouveau (File › Export Project…) et rouvrez le dossier."
-                                ),
-                                Lang::En => format!(
-                                    "{host} was saved after this export: if it has changed since, export it again (File › Export Project…) and open the folder again."
-                                ),
-                            })
-                            .color(WARN)
-                            .size(12.0),
-                        )
-                        .wrap(),
-                    );
-                }
             });
-        ui.add_space(4.0);
+            if self.notes_folded {
+                return;
+            }
+            for (tint, line) in &lines {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (dot, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, *tint);
+                    ui.add(egui::Label::new(RichText::new(line).size(13.5).color(mixed(TEXT, TEXT_DIM, 0.35))).wrap());
+                });
+            }
+        });
+        ui.add_space(2.0);
     }
 
     fn header(&self, ui: &mut Ui, columns: &Columns) {
@@ -952,7 +1506,7 @@ impl App {
                     rect.left_center(),
                     Align2::LEFT_CENTER,
                     text.to_uppercase(),
-                    FontId::proportional(10.5),
+                    medium(10.5),
                     TEXT_DIM,
                 );
             };
@@ -960,6 +1514,7 @@ impl App {
             column(self.t("Rôle", "Role"), ROLE_WIDTH);
             column("Fader", columns.fader);
             column(self.t("Panoramique", "Pan"), PAN_WIDTH);
+            column(self.t("Fréquences", "Frequencies"), TONES_WIDTH);
             column(self.t("Plugins et filtres", "Plugins and filters"), columns.filters);
             column(self.t("Suivi du fader", "Fader moves"), columns.ride);
         });
@@ -975,7 +1530,7 @@ impl App {
         let mut new_pan = None;
         let lang = self.lang;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().item_spacing.y = 6.0;
             for (index, source) in self.sources.iter().enumerate() {
                 let measured: Option<&Track> = mix
                     .as_ref()
@@ -988,8 +1543,10 @@ impl App {
                 let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_HEIGHT));
                 let hovered = ui.rect_contains_pointer(row);
                 ui.painter()
-                    .rect_filled(row, 8.0, if hovered { ROW_HOVER } else { CARD });
-                let stripe = Rect::from_min_size(row.min + vec2(5.0, 9.0), vec2(4.0, ROW_HEIGHT - 18.0));
+                    .rect_filled(row, 10.0, if hovered { ROW_HOVER } else { CARD });
+                ui.painter()
+                    .rect_stroke(row, 10.0, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+                let stripe = Rect::from_min_size(row.min + vec2(5.0, 11.0), vec2(4.0, ROW_HEIGHT - 22.0));
                 ui.painter().rect_filled(stripe, 2.0, tint);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1003,10 +1560,10 @@ impl App {
                         .painter()
                         .with_clip_rect(Rect::from_min_max(cell.min, cell.max - vec2(8.0, 0.0)));
                     painter.text(
-                        cell.left_center() - vec2(0.0, 8.0),
+                        cell.left_center() - vec2(0.0, 9.0),
                         Align2::LEFT_CENTER,
                         &source.name,
-                        FontId::proportional(14.5),
+                        medium(15.0),
                         if silent { TEXT_DIM } else { TEXT },
                     );
                     let detail = match measured {
@@ -1044,7 +1601,7 @@ impl App {
                         cell.left_center() + vec2(0.0, 10.0),
                         Align2::LEFT_CENTER,
                         detail,
-                        FontId::proportional(11.5),
+                        FontId::proportional(12.0),
                         TEXT_DIM,
                     );
                     if measured.is_some_and(|track| !track.remarks.is_empty()) {
@@ -1082,6 +1639,8 @@ impl App {
                             if let Some(asked) = pan(ui, lang, track.pan, source.pan.is_some(), tint) {
                                 new_pan = Some((index, asked));
                             }
+                            let held = self.tones.iter().find(|(path, _, _)| *path == track.path);
+                            tones(ui, lang, held.map(|(_, tones, range)| (tones, *range)), tint);
                             let layout = Layout::left_to_right(Align::Center);
                             // The chips stay in their column: what does not fit is cut off, and each
                             // still says what it is under the pointer.
@@ -1160,7 +1719,10 @@ impl App {
                         }
                         None => {
                             ui.allocate_exact_size(
-                                vec2(columns.fader + PAN_WIDTH + columns.filters + columns.ride, ROW_HEIGHT),
+                                vec2(
+                                    columns.fader + PAN_WIDTH + TONES_WIDTH + columns.filters + columns.ride,
+                                    ROW_HEIGHT,
+                                ),
                                 Sense::hover(),
                             );
                         }
@@ -1201,242 +1763,408 @@ impl App {
         }
     }
 
-    /// What Régie is asked to decide: one line of switches above the tracks.
+    /// What Régie is asked to decide, in groups, beside the tracks.
     fn decisions(&mut self, ui: &mut Ui) {
         let lang = self.lang;
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(14.0, 6.0);
-            let mut toggle = |ui: &mut Ui, value: &mut bool, text: &str, hint: &str| {
-                changed |= ui.checkbox(value, text).on_hover_text(hint).changed();
-            };
-            toggle(
+        let percent = |value: f64| format!("{:.0} %", value * 100.0);
+        let group = |ui: &mut Ui, title: &str, content: &mut dyn FnMut(&mut Ui)| {
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 7.0;
+                ui.label(caps(title));
+                ui.add_space(1.0);
+                content(ui);
+            });
+            ui.add_space(2.0);
+        };
+
+        group(ui, lang.pick("Équilibre", "Balance"), &mut |ui| {
+            changed |= toggle(
                 ui,
+                lang,
                 &mut self.options.filters,
                 lang.pick("Coupe-bas", "High-pass filters"),
-                lang.pick(
-                    "Sous ce que chaque piste contient, jamais au-dessus de 100 Hz, aucun sur la basse et la grosse caisse.",
-                    "Under what each track holds, never above 100 Hz, none on bass and kick drum.",
+                &Help::new(
+                    lang,
+                    (
+                        "Un filtre sous ce que chaque piste contient, jamais au-dessus de 100 Hz, aucun sur la basse et la grosse caisse.",
+                        "A filter under what each track holds, never above 100 Hz, none on bass and kick drum.",
+                    ),
+                    (
+                        "Enlève les grondements qu'on n'entend pas mais qui prennent la place de la basse et brouillent le grave. À couper si une piste vous semble amaigrie.",
+                        "Takes out the rumble that is not heard but takes the room of the bass and muddies the low end. Switch it off if a track sounds thin.",
+                    ),
                 ),
             );
-            toggle(
+            changed |= toggle(
                 ui,
+                lang,
                 &mut self.options.masking,
                 lang.pick("Place pour la voix", "Room for the vocal"),
-                lang.pick(
-                    "Une coupe de 3 dB au plus sur les pistes qui couvrent la voix entre 300 Hz et 5 kHz, moins si elles sont sur un côté ; de même sur la basse face à la grosse caisse.",
-                    "A cut of 3 dB at most on the tracks that cover the vocal between 300 Hz and 5 kHz, less if they sit to one side; the same on the bass against the kick drum.",
+                &Help::new(
+                    lang,
+                    (
+                        "Une coupe de 3 dB au plus sur les pistes qui couvrent la voix entre 300 Hz et 5 kHz, moins si elles sont sur un côté ; de même sur la basse face à la grosse caisse.",
+                        "A cut of 3 dB at most on the tracks that cover the vocal between 300 Hz and 5 kHz, less if they sit to one side; the same on the bass against the kick drum.",
+                    ),
+                    (
+                        "La voix se comprend sans monter son fader : ce sont les autres pistes qui lui laissent ses fréquences. À couper si les instruments vous semblent creusés.",
+                        "The vocal is understood without pushing its fader: the other tracks leave it its frequencies. Switch it off if the instruments sound hollow.",
+                    ),
                 ),
             );
-            toggle(
+            changed |= toggle(
                 ui,
+                lang,
                 &mut self.options.pan,
                 lang.pick("Panoramiques", "Pans"),
-                lang.pick(
-                    "Grosse caisse, caisse claire, basse et voix au centre ; le reste réparti pour que les deux côtés pèsent autant.",
-                    "Kick, snare, bass and vocal in the middle; the rest spread so that both sides weigh the same.",
+                &Help::new(
+                    lang,
+                    (
+                        "Grosse caisse, caisse claire, basse et voix au centre ; le reste réparti pour que les deux côtés pèsent autant.",
+                        "Kick, snare, bass and vocal in the middle; the rest spread so that both sides weigh the same.",
+                    ),
+                    (
+                        "Élargit le mix et sépare les instruments qui se gênent au centre, sans faire pencher l'ensemble. Chaque piste se replace à la main en glissant son point dans la colonne Panoramique.",
+                        "Widens the mix and parts the instruments that crowd the middle, without making it lean. Each track can be placed by hand by dragging its dot in the Pan column.",
+                    ),
                 ),
             );
-            toggle(
+            changed |= toggle(
                 ui,
+                lang,
                 &mut self.options.build_up,
                 lang.pick("Accumulations", "Pile-ups"),
-                lang.pick(
-                    "Là où plusieurs pistes s'empilent dans la même bande et la font dépasser de ses voisines, celle qui compte le moins y est coupée de 2 dB au plus.",
-                    "Where several tracks pile up in the same band and make it stand above its neighbours, the one that matters least there is cut by 2 dB at most.",
+                &Help::new(
+                    lang,
+                    (
+                        "Là où plusieurs pistes s'empilent dans la même bande et la font dépasser de ses voisines, celle qui compte le moins y est coupée de 2 dB au plus.",
+                        "Where several tracks pile up in the same band and make it stand above its neighbours, the one that matters least there is cut by 2 dB at most.",
+                    ),
+                    (
+                        "Évite le son « boueux » ou « nasillard » quand plusieurs pistes insistent sur la même zone.",
+                        "Avoids a muddy or boxy sound when several tracks insist on the same range.",
+                    ),
                 ),
             );
-            toggle(
+            changed |= toggle(
                 ui,
+                lang,
                 &mut self.options.depth,
                 lang.pick("Profondeur", "Depth"),
-                lang.pick(
-                    "Les chœurs et les claviers passent derrière : leur aigu est baissé de 1 à 1,5 dB au-dessus de 8 kHz. Sans réverbération, que Régie ne pose pas, c'est avec le niveau toute la profondeur qu'il y a.",
-                    "The backing vocals and the keys go behind: their top is turned down by 1 to 1.5 dB above 8 kHz. Without a reverb, which Régie does not place, this and the level are all the depth there is.",
+                &Help::new(
+                    lang,
+                    (
+                        "Les chœurs et les claviers passent derrière : leur aigu est baissé de 1 à 1,5 dB au-dessus de 8 kHz. Sans réverbération, que Régie ne pose pas, c'est avec le niveau toute la profondeur qu'il y a.",
+                        "The backing vocals and the keys go behind: their top is turned down by 1 to 1.5 dB above 8 kHz. Without a reverb, which Régie does not place, this and the level are all the depth there is.",
+                    ),
+                    (
+                        "Donne un avant et un arrière : la voix principale reste devant, l'accompagnement recule d'un pas.",
+                        "Gives a front and a back: the lead vocal stays in front, the backing steps back.",
+                    ),
                 ),
             );
-            if ui.available_size_before_wrap().x < 330.0 { ui.end_row(); }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(dim(lang.pick("Suivi du fader", "Fader moves")).size(13.0)).on_hover_text(lang.pick(
-                    "Voix : le fader de la voix suit l'accompagnement, à ±3 dB. Toutes : les autres pistes sont aussi égalisées autour de leur niveau, à ±1,5 dB.",
-                    "Vocal: the fader of the vocal follows its backing, within ±3 dB. All: the other tracks are evened out around their level too, within ±1.5 dB.",
-                ));
-                let choices = [
-                    (Ride::None, lang.pick("Aucun", "None")),
-                    (Ride::Lead, lang.pick("Voix", "Vocal")),
-                    (Ride::All, lang.pick("Toutes", "All")),
-                ];
-                if let Some(ride) = segmented(ui, self.options.ride, &choices) {
-                    self.options.ride = ride;
+            ui.add_space(2.0);
+            changed |= slide(
+                ui,
+                lang,
+                lang.pick("Crête du mix", "Peak of the mix"),
+                &Help::new(
+                    lang,
+                    (
+                        "Tous les faders bougent ensemble pour que la plus haute crête du mix soit à ce niveau.",
+                        "Every fader moves together so that the highest peak of the mix sits at this level.",
+                    ),
+                    (
+                        "Garde de la marge avant la saturation, pour le mastering. −6 dBFS est une valeur courante ; plus haut si le mix ne sera pas masterisé.",
+                        "Keeps headroom before clipping, for mastering. −6 dBFS is a common value; higher if the mix will not be mastered.",
+                    ),
+                ),
+                &mut self.options.peak_db,
+                (-18.0, 0.0),
+                0.5,
+                |value| format!("{} dBFS", lang.plain(value)),
+            );
+        });
+
+        group(ui, lang.pick("Automation du volume", "Volume automation"), &mut |ui| {
+            let name = lang.pick("Suivi du fader", "Fader moves");
+            let help = Help::new(
+                lang,
+                (
+                    "Voix : le fader de la voix suit l'accompagnement, à ±3 dB. Toutes : les autres pistes sont aussi égalisées autour de leur niveau, à ±1,5 dB. Aucun : les faders restent fixes.",
+                    "Vocal: the fader of the vocal follows its backing, within ±3 dB. All: the other tracks are evened out around their level too, within ±1.5 dB. None: the faders stay put.",
+                ),
+                (
+                    "Fait ce qu'on fait à la main sur une console : tenir la voix au-dessus de l'accompagnement, du couplet calme au refrain chargé, sans écraser le son comme un compresseur.",
+                    "Does what is done by hand on a desk: keeping the vocal above its backing, from the quiet verse to the busy chorus, without squashing the sound as a compressor does.",
+                ),
+            );
+            let label = ui.add(egui::Label::new(RichText::new(name).size(14.0)).sense(Sense::hover()));
+            explain(label, lang, name, &help);
+            let choices = [
+                (Ride::None, lang.pick("Aucun", "None")),
+                (Ride::Lead, lang.pick("Voix seule", "Vocal only")),
+                (Ride::All, lang.pick("Toutes les pistes", "All tracks")),
+            ];
+            if let Some(ride) = segmented(ui, self.options.ride, &choices) {
+                self.options.ride = ride;
+                changed = true;
+            }
+            ui.add_space(2.0);
+            if self.options.ride != Ride::None {
+                changed |= slide(
+                    ui,
+                    lang,
+                    lang.pick("Ampleur du suivi", "Depth of the moves"),
+                    &Help::new(
+                        lang,
+                        (
+                            "Jusqu'où les faders ont le droit d'aller. À 100 % : ±3 dB sur la voix, ±1,5 dB sur les autres pistes.",
+                            "How far the faders may go. At 100 %: ±3 dB on the vocal, ±1.5 dB on the other tracks.",
+                        ),
+                        (
+                            "Plus bas, les nuances du jeu sont gardées. Plus haut, chaque mot reste au même niveau, au prix d'un chant moins vivant.",
+                            "Lower, the dynamics of the playing are kept. Higher, every word stays at the same level, and the singing is less alive.",
+                        ),
+                    ),
+                    &mut self.options.ride_depth,
+                    (0.5, 2.0),
+                    0.05,
+                    percent,
+                );
+            }
+        });
+
+        group(ui, lang.pick("Calage au tempo", "Timing"), &mut |ui| {
+            let name = "Tempo";
+            let help = Help::new(
+                lang,
+                (
+                    "Tempo du morceau. Le son n'est pas remis à ce tempo : il place l'automation et donne la grille du calage. Ne le changez pas ensuite dans Bitwig.",
+                    "Tempo of the song. The sound is not brought to this tempo: it places the automation and gives the grid of the timing. Do not change it in Bitwig afterwards.",
+                ),
+                (
+                    "Le calage n'a de sens que si c'est le tempo auquel le morceau a été joué. Pour un projet Bitwig, il est lu dans le projet.",
+                    "The timing only makes sense if this is the tempo the song was played at. For a Bitwig project, it is read from the project.",
+                ),
+            );
+            let mut bpm = self.bpm;
+            let mut settled = false;
+            row(ui, lang, name, &help, |ui| {
+                let field = ui.add(
+                    egui::DragValue::new(&mut bpm)
+                        .range(20.0..=666.0)
+                        .speed(0.25)
+                        .max_decimals(2)
+                        .suffix(" BPM"),
+                );
+                settled = field.drag_stopped() || field.lost_focus();
+            });
+            self.bpm = bpm;
+            if settled && (self.options.align > 0.0 || self.options.tight > 0.0) && self.bpm != self.mixed_bpm {
+                changed = true;
+            }
+            changed |= slide(
+                ui,
+                lang,
+                lang.pick("Instruments", "Instruments"),
+                &Help::new(
+                    lang,
+                    (
+                        "Là où les instruments s'écartent du clic au fil du morceau, ils y sont ramenés de cette part du chemin, par un léger étirement qui garde la hauteur et le jeu de chaque coup. Les voix les suivent. Le projet joue alors une copie recalée de la piste.",
+                        "Where the instruments drift from the click along the song, they are brought back to it this share of the way, by a slight stretch that keeps the pitch and the feel of each stroke. The vocals go with them. The project then plays a copy of the track put back in time.",
+                    ),
+                    (
+                        "Resserre un morceau joué au clic mais qui flotte par endroits. Mettez 0 si le morceau n'a pas été joué au clic, ou si vous entendez un flottement sur une piste.",
+                        "Tightens a song played to a click that wanders in places. Set 0 if the song was not played to a click, or if you hear a wobble on a track.",
+                    ),
+                ),
+                &mut self.options.tight,
+                (0.0, 1.0),
+                0.05,
+                percent,
+            );
+            changed |= slide(
+                ui,
+                lang,
+                lang.pick("Voix", "Vocals"),
+                &Help::new(
+                    lang,
+                    (
+                        "Les voix sont coupées à leurs silences et chaque morceau glisse vers la ligne la plus proche de la grille, de cette part du chemin, avec un court fondu à chaque coupe. La grille est lue sur les autres pistes ; si elles ne s'y tiennent pas, rien n'est déplacé.",
+                        "The vocals are cut at their silences and each piece slides towards the nearest line of the grid, this share of the way, with a short fade at each cut. The grid is read from the other tracks; if they do not sit on it, nothing is moved.",
+                    ),
+                    (
+                        "Rattrape les entrées en avance ou en retard. 50 % resserre sans rendre le chant mécanique ; 100 % pose chaque entrée sur la grille.",
+                        "Catches the entries that are early or late. 50 % tightens without making the singing mechanical; 100 % puts every entry on the grid.",
+                    ),
+                ),
+                &mut self.options.align,
+                (0.0, 1.0),
+                0.05,
+                percent,
+            );
+            let help = Help::new(
+                lang,
+                (
+                    "Les lignes sur lesquelles les voix sont calées : croches (1/8) ou doubles croches (1/16).",
+                    "The lines the vocals are put on: eighth notes (1/8) or sixteenth notes (1/16).",
+                ),
+                (
+                    "1/16 pour un chant rapide ou syncopé. 1/8 pour un chant posé, où une entrée sur la double croche serait plutôt une erreur.",
+                    "1/16 for fast or syncopated singing. 1/8 for laid-back singing, where an entry on a sixteenth would rather be a mistake.",
+                ),
+            );
+            row(ui, lang, lang.pick("Grille des voix", "Vocal grid"), &help, |ui| {
+                if let Some(per_beat) = segmented(ui, self.options.per_beat, &[(2, "1/8"), (4, "1/16")]) {
+                    self.options.per_beat = per_beat;
                     changed = true;
                 }
             });
-            if ui.available_size_before_wrap().x < 340.0 { ui.end_row(); }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(dim(lang.pick("Crête du mix", "Peak of the mix")).size(13.0)).on_hover_text(lang.pick(
-                    "Tous les faders bougent ensemble pour que la plus haute crête du mix soit là.",
-                    "Every fader moves together so that the highest peak of the mix sits there.",
-                ));
-                let slider = egui::Slider::new(&mut self.options.peak_db, -18.0..=0.0)
-                    .step_by(0.5)
-                    .suffix(" dBFS")
-                    .custom_formatter(move |value, _| lang.plain(value));
-                let response = ui.add(slider);
-                changed |= response.drag_stopped() || (response.changed() && !response.dragged());
-            });
         });
-        // What is done to the tracks before the faders: the voices and the plugins.
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(14.0, 6.0);
-            ui.spacing_mut().slider_width = 84.0;
-            let share = |ui: &mut Ui, value: &mut f64, most: f64, least: f64, text: &str, hint: &str| -> bool {
-                let mut moved = false;
-                if ui.available_size_before_wrap().x < 270.0 { ui.end_row(); }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(dim(text).size(13.0)).on_hover_text(hint);
-                    let slider = egui::Slider::new(value, least..=most)
-                        .step_by(0.05)
-                        .custom_formatter(|value, _| format!("{:.0} %", value * 100.0))
-                        .custom_parser(|text| text.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|n| n / 100.0));
-                    let response = ui.add(slider);
-                    moved = response.drag_stopped() || (response.changed() && !response.dragged());
-                });
-                moved
-            };
-            changed |= share(
-                ui,
-                &mut self.options.ride_depth,
-                2.0,
-                0.5,
-                lang.pick("Ampleur du suivi", "Depth of the moves"),
-                lang.pick(
-                    "Jusqu'où les faders suivent le niveau des prises au fil du morceau. À 100 % : ±3 dB sur la voix, ±1,5 dB sur les autres pistes.",
-                    "How far the faders follow the level of the takes along the song. At 100 %: ±3 dB on the vocal, ±1.5 dB on the other tracks.",
-                ),
-            );
-            changed |= share(
-                ui,
-                &mut self.options.tight,
-                1.0,
-                0.0,
-                lang.pick("Calage des instruments", "Instrument timing"),
-                lang.pick(
-                    "Là où les instruments s'écartent du clic au fil du morceau, ils y sont ramenés de cette part du chemin, par un léger étirement qui garde la hauteur et le jeu de chaque coup. Les voix les suivent. Le projet joue alors une copie recalée de la piste. 0 : rien n'est étiré.",
-                    "Where the instruments drift from the click along the song, they are brought back to it this share of the way, by a slight stretch that keeps the pitch and the feel of each stroke. The vocals go with them. The project then plays a copy of the track put back in time. 0: nothing is stretched.",
-                ),
-            );
-            changed |= share(
-                ui,
-                &mut self.options.align,
-                1.0,
-                0.0,
-                lang.pick("Calage des voix", "Vocal timing"),
-                lang.pick(
-                    "Les voix sont coupées aux silences et chaque morceau glisse vers la ligne la plus proche de la grille, de cette part du chemin. La grille est lue sur les autres pistes au tempo donné en bas, passage par passage : les voix suivent donc des musiciens qui s'écartent du clic ; si elles ne s'y tiennent pas, rien n'est déplacé.",
-                    "The vocals are cut at the silences and each piece slides towards the nearest line of the grid, this share of the way. The grid is read from the other tracks at the tempo given below, passage by passage, so the vocals follow players who drift against the click; if they do not sit on it, nothing is moved.",
-                ),
-            );
-            if ui.available_size_before_wrap().x < 110.0 { ui.end_row(); }
-            if let Some(per_beat) = segmented(ui, self.options.per_beat, &[(2, "1/8"), (4, "1/16")]) {
-                self.options.per_beat = per_beat;
-                changed = true;
+
+        group(ui, lang.pick("Voix et plugins", "Vocals and plugins"), &mut |ui| {
+            ui.add_enabled_ui(regie::chain::AVAILABLE, |ui| {
+                changed |= toggle(
+                    ui,
+                    lang,
+                    &mut self.options.plugins,
+                    "Plugins",
+                    &Help::new(
+                        lang,
+                        (
+                            "Tessiture, Épure et Relief sur les voix, Relief sur les instruments dont le niveau varie beaucoup. Le son passe vraiment par eux ici, et ils sont posés, réglés, sur les pistes du projet.",
+                            "Tessiture, Épure and Relief on the vocals, Relief on the instruments whose level ranges widely. The sound really goes through them here, and they are put, set, on the tracks of the project.",
+                        ),
+                        (
+                            "Ce sont les traitements de base d'une voix : justesse, nettoyage, compression. Dans Bitwig ils s'ouvrent sur ces réglages, que vous pouvez retoucher ou éteindre.",
+                            "These are the basic treatments of a voice: tuning, cleaning, compression. In Bitwig they open on these settings, which you can adjust or switch off.",
+                        ),
+                    ),
+                );
+            });
+            if !self.options.plugins {
+                return;
             }
-            if ui.available_size_before_wrap().x < 100.0 { ui.end_row(); }
-            let plugins = ui
-                .add_enabled(regie::chain::AVAILABLE, egui::Checkbox::new(&mut self.options.plugins, "Plugins"))
-                .on_hover_text(lang.pick(
-                    "Tessiture, Épure et Relief sur les voix, Relief sur les instruments dont le niveau varie beaucoup. Le son passe vraiment par eux ici, et ils sont posés, réglés, sur les pistes du projet.",
-                    "Tessiture, Épure and Relief on the vocals, Relief on the instruments whose level ranges widely. The sound really goes through them here, and they are put, set, on the tracks of the project.",
-                ));
-            changed |= plugins.changed();
-            if self.options.plugins {
-                if ui.available_size_before_wrap().x < 210.0 { ui.end_row(); }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(dim(lang.pick("Voix", "Vocals")).size(13.0)).on_hover_text(lang.pick(
-                        "Naturel : nettoyée et tenue légèrement. Moderne : proche, brillante, stable. Vintage : ronde, compression qui respire. Intime : très proche, respirations gardées. Parlé, rap : ferme, chaque mot au même niveau.",
-                        "Natural: cleaned and held lightly. Modern: close, bright, steady. Vintage: round, a compressor that breathes. Intimate: very close, breaths kept. Spoken, rap: firm, every word at the same level.",
-                    ));
-                    let mut chosen = self.options.voice;
-                    egui::ComboBox::from_id_salt("voice").selected_text(report::style(lang, chosen)).width(96.0).show_ui(ui, |ui| {
+            let help = Help::new(
+                lang,
+                (
+                    "Naturel : nettoyée et tenue légèrement. Moderne : proche, brillante, stable. Vintage : ronde, compression qui respire. Intime : très proche, respirations gardées. Parlé, rap : ferme, chaque mot au même niveau.",
+                    "Natural: cleaned and held lightly. Modern: close, bright, steady. Vintage: round, a compressor that breathes. Intimate: very close, breaths kept. Spoken, rap: firm, every word at the same level.",
+                ),
+                (
+                    "Donne la couleur d'ensemble de la voix. Le plus simple est de les essayer à l'écoute, en basculant Avant / Après.",
+                    "Gives the overall colour of the voice. The simplest is to try them by ear, switching Before / After.",
+                ),
+            );
+            row(ui, lang, lang.pick("Style de voix", "Vocal style"), &help, |ui| {
+                let mut chosen = self.options.voice;
+                egui::ComboBox::from_id_salt("voice")
+                    .selected_text(report::style(lang, chosen))
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
                         for style in regie::chain::Style::ALL {
                             ui.selectable_value(&mut chosen, style, report::style(lang, style));
                         }
                     });
-                    if chosen != self.options.voice {
-                        self.options.voice = chosen;
-                        changed = true;
+                if chosen != self.options.voice {
+                    self.options.voice = chosen;
+                    changed = true;
+                }
+            });
+            changed |= slide(
+                ui,
+                lang,
+                lang.pick("Dose", "Amount"),
+                &Help::new(
+                    lang,
+                    (
+                        "Combien du style est appliqué : nettoyage, compression et couleur.",
+                        "How much of the style is applied: cleaning, compression and colour.",
+                    ),
+                    (
+                        "Baissez si la voix sonne trop traitée, montez si elle manque de tenue ou de présence.",
+                        "Lower it if the voice sounds too processed, raise it if it lacks steadiness or presence.",
+                    ),
+                ),
+                &mut self.options.amount,
+                (0.0, regie::chain::MOST),
+                0.05,
+                percent,
+            );
+            changed |= slide(
+                ui,
+                lang,
+                lang.pick("Justesse", "Tuning"),
+                &Help::new(
+                    lang,
+                    (
+                        "Part du chemin que chaque note fait vers la note de sa gamme, dans Tessiture. À 0, Tessiture n'est pas posé. Les notes déjà justes ne sont pas touchées.",
+                        "Share of the way each note goes to the note of its scale, in Tessiture. At 0, Tessiture is not put on. Notes already in tune are left alone.",
+                    ),
+                    (
+                        "50 % corrige en gardant le naturel du chant ; 100 % pose chaque note juste, ce qui peut s'entendre comme un effet.",
+                        "50 % corrects and keeps the singing natural; 100 % puts every note in tune, which may be heard as an effect.",
+                    ),
+                ),
+                &mut self.options.tune,
+                (0.0, 1.0),
+                0.05,
+                percent,
+            );
+            if self.options.tune <= 0.0 {
+                return;
+            }
+            // The scale read from what is sung, as the mix shown found it.
+            let read = self.mix.as_ref().and_then(|mix| {
+                mix.tracks
+                    .iter()
+                    .flat_map(|track| &track.devices)
+                    .find_map(|device| match &device.summary {
+                        regie::chain::Summary::Tuned { root, .. } => Some(*root),
+                        _ => None,
+                    })
+            });
+            let every = lang.pick("tous les demi-tons", "every semitone");
+            let shown = match (self.options.key, read) {
+                (Some(root), _) => plain(report::scale(lang, root)),
+                (None, Some(Some(root))) => format!("auto : {}", plain(report::scale(lang, root))),
+                (None, Some(None)) => format!("auto : {every}"),
+                (None, None) => "auto".to_string(),
+            };
+            // Not read: the wrong notes stay, each on its nearest semitone.
+            let unread = self.options.key.is_none() && read == Some(None);
+            let name = lang.pick("Gamme", "Scale");
+            let help = Help::new(
+                lang,
+                (
+                    "La gamme vers laquelle Tessiture ramène les notes. Auto : lue dans ce qui est chanté. Si elle n'est pas reconnue (affichée en jaune), chaque note va au demi-ton le plus proche.",
+                    "The scale Tessiture brings the notes to. Auto: read from what is sung. If it is not recognised (shown in yellow), each note goes to the nearest semitone.",
+                ),
+                (
+                    "Avec la bonne tonalité, une fausse note est ramenée dans la gamme au lieu d'être posée sur le demi-ton voisin, qui peut être faux lui aussi. Si « auto » se trompe, donnez la tonalité du morceau.",
+                    "With the right key, a wrong note is brought into the scale instead of being put on the next semitone, which may be wrong too. If \"auto\" gets it wrong, give the key of the song.",
+                ),
+            );
+            let label = ui.add(egui::Label::new(RichText::new(name).size(14.0)).sense(Sense::hover()));
+            explain(label, lang, name, &help);
+            let mut chosen = self.options.key;
+            let text = RichText::new(shown).color(if unread { WARN } else { TEXT });
+            egui::ComboBox::from_id_salt("key")
+                .selected_text(text)
+                .width(ui.available_width() - 8.0)
+                .height(420.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, None, "auto");
+                    for root in 0..12u8 {
+                        ui.selectable_value(&mut chosen, Some(root), plain(report::scale(lang, root)));
                     }
                 });
-                changed |= share(
-                    ui,
-                    &mut self.options.amount,
-                    regie::chain::MOST,
-                    0.0,
-                    lang.pick("Dose", "Amount"),
-                    lang.pick(
-                        "Combien du style : nettoyage, compression et couleur.",
-                        "How much of the style: cleaning, compression and colour.",
-                    ),
-                );
-                changed |= share(
-                    ui,
-                    &mut self.options.tune,
-                    1.0,
-                    0.0,
-                    lang.pick("Justesse", "Tuning"),
-                    lang.pick(
-                        "Part du chemin que chaque note fait vers la note de sa gamme, dans Tessiture. 0 : Tessiture n'est pas posé.",
-                        "Share of the way each note goes to the note of its scale, in Tessiture. 0: Tessiture is not put on.",
-                    ),
-                );
-                if self.options.tune > 0.0 {
-                    // The scale read from what is sung, as the mix shown found it.
-                    let read = self.mix.as_ref().and_then(|mix| {
-                        mix.tracks
-                            .iter()
-                            .flat_map(|track| &track.devices)
-                            .find_map(|device| match &device.summary {
-                                regie::chain::Summary::Tuned { root, .. } => Some(*root),
-                                _ => None,
-                            })
-                    });
-                    let every = lang.pick("tous les demi-tons", "every semitone");
-                    let shown = match (self.options.key, read) {
-                        (Some(root), _) => plain(report::scale(lang, root)),
-                        (None, Some(Some(root))) => format!("auto : {}", plain(report::scale(lang, root))),
-                        (None, Some(None)) => format!("auto : {every}"),
-                        (None, None) => "auto".to_string(),
-                    };
-                    // Not read: the wrong notes stay, each on its nearest semitone.
-                    let unread = self.options.key.is_none() && read == Some(None);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(lang.pick("Gamme", "Scale")).color(TEXT_DIM))
-                            .on_hover_text(lang.pick(
-                                "La gamme vers laquelle Tessiture ramène les notes. Auto : lue dans ce qui est chanté. Si elle n'est pas reconnue, chaque note va au demi-ton le plus proche et une fausse note reste fausse : donnez alors la tonalité du morceau.",
-                                "The scale Tessiture brings the notes to. Auto: read from what is sung. If it is not recognised, each note goes to the nearest semitone and a wrong note stays wrong: give the key of the song then.",
-                            ));
-                        let mut chosen = self.options.key;
-                        let text = RichText::new(shown).color(if unread { WARN } else { TEXT });
-                        egui::ComboBox::from_id_salt("key")
-                            .selected_text(text)
-                            .width(210.0)
-                            .height(420.0)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut chosen, None, "auto");
-                                for root in 0..12u8 {
-                                    ui.selectable_value(&mut chosen, Some(root), plain(report::scale(lang, root)));
-                                }
-                            });
-                        if chosen != self.options.key {
-                            self.options.key = chosen;
-                            changed = true;
-                        }
-                    });
-                }
+            if chosen != self.options.key {
+                self.options.key = chosen;
+                changed = true;
             }
         });
         if changed {
@@ -1514,60 +2242,53 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (name, hint, was, is, better) in figures {
-                let (rect, response) = ui.allocate_exact_size(vec2(width, 52.0), Sense::hover());
+                let (rect, response) = ui.allocate_exact_size(vec2(width, 78.0), Sense::hover());
                 let painter = ui.painter().with_clip_rect(rect);
-                painter.rect_filled(rect, 8.0, CARD);
-                painter.text(
-                    rect.left_top() + vec2(10.0, 9.0),
-                    Align2::LEFT_TOP,
-                    name.to_uppercase(),
-                    FontId::proportional(10.0),
-                    TEXT_DIM,
-                );
+                painter.rect_filled(rect, 10.0, CARD);
+                painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
                 let ink = match better {
                     Some(true) => GOOD,
                     Some(false) => WARN,
                     None => TEXT,
                 };
-                let base = rect.left_bottom() + vec2(10.0, -9.0);
-                let before = painter.text(base, Align2::LEFT_BOTTOM, was, FontId::monospace(12.0), TEXT_DIM);
-                // An arrow from the figure before to the figure after.
-                let (from, to) = (
-                    pos2(before.right() + 6.0, before.center().y),
-                    pos2(before.right() + 17.0, before.center().y),
-                );
-                painter.line_segment([from, to], Stroke::new(1.2_f32, TEXT_DIM));
-                painter.line_segment([to, to + vec2(-3.5, -3.5)], Stroke::new(1.2_f32, TEXT_DIM));
-                painter.line_segment([to, to + vec2(-3.5, 3.5)], Stroke::new(1.2_f32, TEXT_DIM));
-                painter.text(
-                    pos2(to.x + 6.0, base.y + 1.0),
+                // A mark on the side says at a glance whether the figure got better.
+                if better.is_some() {
+                    let mark =
+                        Rect::from_min_max(rect.left_top() + vec2(0.0, 14.0), rect.left_bottom() + vec2(3.0, -14.0));
+                    painter.rect_filled(mark, 1.5, ink);
+                }
+                let galley = painter.layout_no_wrap(name.to_uppercase(), medium(10.5), TEXT_DIM);
+                painter.galley(rect.left_top() + vec2(14.0, 11.0), galley, TEXT_DIM);
+                let after = painter.text(
+                    rect.left_top() + vec2(14.0, 52.0),
                     Align2::LEFT_BOTTOM,
                     is,
-                    FontId::monospace(14.5),
+                    medium(22.0),
                     ink,
+                );
+                painter.text(
+                    pos2(after.left(), rect.bottom() - 9.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{} {was}", lang.pick("avant", "before")),
+                    FontId::proportional(12.0),
+                    TEXT_DIM,
                 );
                 response.on_hover_text(hint);
             }
         });
-        for warning in report::warnings(lang, mix) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, WARN);
-                ui.label(dim(warning));
-            });
-        }
+        ui.add_space(2.0);
     }
 
     /// The song from start to end, to see where the playback is and to move it.
     fn overview(&mut self, ui: &mut Ui, mix: &Mix) {
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click_and_drag());
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 68.0), Sense::click_and_drag());
         let painter = ui.painter();
-        painter.rect_filled(rect, 6.0, WELL);
+        painter.rect_filled(rect, 10.0, WELL);
+        painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
         let peaks = &self.peaks[usize::from(self.player.after())];
         let played = (self.player.position() / mix.after.frames().max(1) as f64) as f32;
         let tint = if self.player.after() { ACCENT } else { TEXT_DIM };
-        let inner = rect.shrink2(vec2(6.0, 4.0));
+        let inner = rect.shrink2(vec2(10.0, 7.0));
         let width = inner.width() / OVERVIEW as f32;
         for (bar, peak) in peaks.iter().enumerate() {
             let x = inner.left() + (bar as f32 + 0.5) * width;
@@ -1575,7 +2296,7 @@ impl App {
             let ink = if (bar as f32 + 0.5) / OVERVIEW as f32 <= played {
                 tint
             } else {
-                mixed(WELL, tint, 0.32)
+                mixed(WELL, tint, 0.36)
             };
             painter.line_segment(
                 [pos2(x, inner.center().y - half), pos2(x, inner.center().y + half)],
@@ -1672,8 +2393,9 @@ impl App {
         self.overview(ui, &mix);
         ui.add_space(2.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             let playing = self.player.playing();
-            let button = round(ui, 36.0, ACCENT, |painter, centre, ink| {
+            let button = round(ui, 42.0, ACCENT, |painter, centre, ink| {
                 if playing {
                     for x in [-4.5, 4.5] {
                         painter.rect_filled(Rect::from_center_size(centre + vec2(x, 0.0), vec2(4.5, 14.0)), 1.0, ink);
@@ -1716,14 +2438,19 @@ impl App {
                     self.jump(&mix, JUMP);
                 }
             });
+            ui.add_space(4.0);
             let choices = [(false, self.t("Avant", "Before")), (true, self.t("Après", "After"))];
             if let Some(after) = segmented(ui, self.player.after(), &choices) {
                 self.player.set_after(after);
             }
             ui.label(
-                RichText::new(format!("{} / {}", clock(self.player.position() / mix.rate as f64), clock(mix.seconds)))
-                    .monospace()
-                    .size(12.5)
+                RichText::new(clock(self.player.position() / mix.rate as f64))
+                    .font(FontId::monospace(15.0))
+                    .color(TEXT),
+            );
+            ui.label(
+                RichText::new(format!("/ {}", clock(mix.seconds)))
+                    .font(FontId::monospace(12.5))
                     .color(TEXT_DIM),
             );
             if let Some(error) = &self.player.error {
@@ -1733,7 +2460,7 @@ impl App {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ready = self.fresh() && self.writing.is_none();
-                let write = primary(self.t("Écrire le projet", "Write the project")).min_size(vec2(160.0, 34.0));
+                let write = primary(self.t("Écrire le projet", "Write the project")).min_size(vec2(190.0, 40.0));
                 if ui
                     .add_enabled(ready, write)
                     .on_hover_text(self.t(
@@ -1744,7 +2471,7 @@ impl App {
                 {
                     self.write(ui.ctx());
                 }
-                if ui.add_enabled(self.picking_folder.is_none(), egui::Button::new("…")).on_hover_text(self.t("Choisir un autre dossier", "Choose another folder")).clicked() {
+                if ui.add_enabled(self.picking_folder.is_none(), egui::Button::new(self.t("Dossier…", "Folder…")).min_size(vec2(0.0, 40.0))).on_hover_text(self.t("Choisir où écrire le projet", "Choose where to write the project")).clicked() {
                     let (sender, receiver) = channel();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
@@ -1752,13 +2479,6 @@ impl App {
                         ctx.request_repaint();
                     });
                     self.picking_folder = Some(receiver);
-                }
-                let tempo = ui.add(egui::DragValue::new(&mut self.bpm).range(20.0..=666.0).speed(0.25).max_decimals(2).suffix(" BPM")).on_hover_text(self.t(
-                    "Tempo du morceau. Le son n'est pas étiré ; le tempo place l'automation et donne la grille du calage des voix, donc ne le changez pas ensuite dans l'hôte.",
-                    "Tempo of the song. The sound is not stretched; the tempo places the automation and gives the grid the vocals are put on, so do not change it in the host afterwards.",
-                ));
-                if (tempo.drag_stopped() || tempo.lost_focus()) && (self.options.align > 0.0 || self.options.tight > 0.0) && self.bpm != self.mixed_bpm {
-                    self.changed(ui.ctx());
                 }
                 if self.project.is_none() {
                     let label = self.t("Sans copier le son", "Without copying the sound");
@@ -1848,8 +2568,8 @@ impl eframe::App for App {
         }
 
         let bar = egui::Frame::new()
-            .fill(FACE)
-            .inner_margin(egui::Margin::symmetric(18, 12));
+            .fill(PANEL)
+            .inner_margin(egui::Margin::symmetric(18, 11));
         egui::TopBottomPanel::top("top")
             .frame(bar)
             .show_separator_line(false)
@@ -1858,24 +2578,42 @@ impl eframe::App for App {
             egui::TopBottomPanel::bottom("transport")
                 .frame(
                     egui::Frame::new()
-                        .fill(CARD)
+                        .fill(PANEL)
                         .inner_margin(egui::Margin::symmetric(18, 12)),
                 )
                 .show_separator_line(false)
                 .show(ctx, |ui| self.transport(ui));
+            egui::SidePanel::left("settings")
+                .exact_width(SETTINGS_WIDTH)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(FACE).inner_margin(egui::Margin {
+                    left: 18,
+                    right: 4,
+                    top: 12,
+                    bottom: 0,
+                }))
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_width(ui.available_width() - 10.0);
+                        self.decisions(ui);
+                        ui.add_space(10.0);
+                    });
+                });
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(FACE).inner_margin(egui::Margin {
                 left: 18,
                 right: 18,
-                top: 2,
+                top: 12,
                 bottom: 10,
             }))
             .show(ctx, |ui| {
                 if let Some(error) = self.error.clone() {
                     egui::Frame::new()
                         .fill(mixed(CARD, BAD, 0.18))
-                        .corner_radius(8.0)
+                        .stroke(Stroke::new(1.0_f32, mixed(CARD, BAD, 0.5)))
+                        .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1899,20 +2637,11 @@ impl eframe::App for App {
                 } else if self.sources.is_empty() {
                     self.empty(ui, hovering);
                 } else {
-                    if self.project.is_some() {
-                        self.project_line(ui);
+                    let mix = self.mix.clone();
+                    if let Some(mix) = &mix {
+                        self.measures(ui, mix);
                     }
-                    egui::Frame::new()
-                        .fill(CARD)
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(14, 9))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            self.decisions(ui);
-                        });
-                    if let Some(mix) = self.mix.clone() {
-                        self.measures(ui, &mix);
-                    }
+                    self.notices(ui, mix.as_deref());
                     ui.add_space(4.0);
                     self.tracks(ui);
                 }
@@ -1952,6 +2681,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Régie")
             .with_app_id("regie")
+            .with_icon(icon())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 600.0])
             .with_drag_and_drop(true),
