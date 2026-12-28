@@ -1,7 +1,9 @@
 //! `regie`: reads the stems of a song and writes a proposed mix beside them.
 
+use regie::listen::Listener;
 use regie::mix::{self, Options, Ride, Source};
 use regie::output;
+use regie::reference::{self, Profile};
 use regie::report::{self, Lang};
 use regie::roles::{self, Role};
 use regie::session::{self, Session};
@@ -28,6 +30,11 @@ Options
       --align <%>         part du chemin que les voix font vers la grille (50 par défaut, 0 : aucun)
       --breaths <dB>      ce dont le fader d'une voix descend sur ses respirations, qui restent
                           dans la prise (6 par défaut, 0 pour les laisser à Épure)
+      --reference <f>     un morceau dont vous aimez le mix, pour y comparer le vôtre : un fichier
+                          (WAV, ou tout format que lit ffmpeg) ou le nom d'une référence déjà
+                          mesurée. Seules ses mesures sont gardées, jamais le son
+      --listen <nom>      mesure ce que joue l'ordinateur (un titre en streaming) et le garde
+                          sous ce nom ; Entrée pour terminer
       --tight <%>         part du chemin que les instruments qui s'écartent du clic font vers lui,
                           par un léger étirement (100 par défaut, 0 : aucun)
       --grid 8|16         grille du calage : croches ou doubles croches (16 par défaut)
@@ -77,6 +84,11 @@ Options
       --align <%>         share of the way the vocals go to the grid (50 by default, 0 for none)
       --breaths <dB>      how far the fader of a voice comes down on its breaths, which stay in
                           the take (6 by default, 0 to leave them to Épure)
+      --reference <f>     a song whose mix you like, to hold yours against: a file (WAV, or
+                          anything ffmpeg reads) or the name of a reference measured before.
+                          Only its figures are kept, never the sound
+      --listen <name>     measures what the computer plays (a streamed song) and keeps it
+                          under that name; Enter to end
       --tight <%>         share of the way the instruments that drift from the click go back to
                           it, by a slight stretch (100 by default, 0 for none)
       --grid 8|16         grid they are put on: eighth or sixteenth notes (16 by default)
@@ -123,6 +135,10 @@ struct Args {
     /// A project saved by a host, to mix again from scratch.
     project: Option<PathBuf>,
     demo: Option<PathBuf>,
+    /// A song to hold the mix against: a file, or the name of one measured before.
+    reference: Option<String>,
+    /// The name to keep what the computer plays under, once measured.
+    listen: Option<String>,
     lang: Lang,
     help: bool,
 }
@@ -141,6 +157,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         link: false,
         project: None,
         demo: None,
+        reference: None,
+        listen: None,
         lang: Lang::of_system(),
         help: false,
     };
@@ -258,6 +276,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     other => return Err(format!("--ride {other} : lead / all / none")),
                 }
             }
+            "--reference" => parsed.reference = Some(value(arg)?),
+            "--listen" => parsed.listen = Some(value(arg)?),
             "--key" => {
                 let name = value(arg)?;
                 parsed.options.key = Some(report::root(&name).ok_or_else(|| {
@@ -404,6 +424,7 @@ fn run_project(args: &Args, project: &Path) -> Result<(), String> {
     let mix = mix::mix(&sources, &options).map_err(|error| report::mix_error(lang, &error))?;
     let written = session.write_all(&mix, bpm, &out, &title, lang)?;
     print!("{}{notes}", report::text(lang, &mix, bpm));
+    print!("{}", against_reference(args, &mix)?);
     println!("\n{}", lang.pick("Écrit dans", "Written to"));
     for path in written {
         println!("  {}", path.display());
@@ -457,10 +478,141 @@ fn run(args: &Args) -> Result<(), String> {
     let mix = mix::mix(&sources, &options).map_err(|error| report::mix_error(lang, &error))?;
     let written = output::write(&mix, &out, &title, args.bpm, args.link, lang)?;
     print!("{}", report::text(lang, &mix, args.bpm));
+    print!("{}", against_reference(args, &mix)?);
     println!("\n{}", lang.pick("Écrit dans", "Written to"));
     for path in written {
         println!("  {}", path.display());
     }
+    Ok(())
+}
+
+/// The reference asked for: measured from its file and kept, or found among those kept.
+fn reference_of(asked: &str, lang: Lang) -> Result<Profile, String> {
+    let kept = reference::folder();
+    let path = Path::new(asked);
+    if path.is_file() {
+        let audio = reference::read(path, lang)?;
+        let name = path
+            .file_stem()
+            .map_or_else(|| asked.to_string(), |stem| stem.to_string_lossy().into_owned());
+        let profile = Profile::of(&name, &audio).ok_or_else(|| {
+            lang.pick(
+                "--reference : il faut au moins vingt secondes de son.",
+                "--reference: at least twenty seconds of sound are needed.",
+            )
+            .to_string()
+        })?;
+        if let Some(folder) = &kept {
+            // Not being able to keep it does not stop the comparison.
+            let _ = reference::save(folder, &profile);
+        }
+        return Ok(profile);
+    }
+    let known = kept.as_deref().map(reference::list).unwrap_or_default();
+    let wanted = asked.trim().to_lowercase();
+    known
+        .iter()
+        .find(|profile| profile.name.to_lowercase() == wanted)
+        .cloned()
+        .ok_or_else(|| {
+            let names: Vec<&str> = known.iter().map(|profile| profile.name.as_str()).collect();
+            format!(
+                "--reference {asked} : {} {}",
+                lang.pick(
+                    "ni un fichier, ni une référence déjà mesurée. Connues :",
+                    "neither a file nor a reference measured before. Known:"
+                ),
+                if names.is_empty() {
+                    lang.pick("aucune", "none").to_string()
+                } else {
+                    names.join(", ")
+                }
+            )
+        })
+}
+
+/// What the mix is like against the reference, if one was asked for.
+fn against_reference(args: &Args, mix: &mix::Mix) -> Result<String, String> {
+    let Some(asked) = &args.reference else {
+        return Ok(String::new());
+    };
+    let reference = reference_of(asked, args.lang)?;
+    let Some(mine) = Profile::of("mix", &mix.after) else {
+        return Ok(format!(
+            "\n{}\n",
+            args.lang.pick(
+                "Référence : le mix est trop court pour y être comparé (vingt secondes au moins).",
+                "Reference: the mix is too short to be held against it (twenty seconds at least)."
+            )
+        ));
+    };
+    Ok(format!(
+        "\n{}\n",
+        reference::lines(args.lang, &mine, &reference).join("\n")
+    ))
+}
+
+/// Measures what the computer plays until Enter is pressed, and keeps it under `name`.
+fn listen(name: &str, lang: Lang) -> Result<(), String> {
+    let device = std::env::var("REGIE_LISTEN_DEVICE").ok();
+    let failed = || {
+        lang.pick(
+            "L'écoute n'a pas pu démarrer : il faut `parec` (PipeWire ou PulseAudio).",
+            "Listening could not start: `parec` is needed (PipeWire or PulseAudio).",
+        )
+        .to_string()
+    };
+    let mut listener = Listener::start(device.as_deref()).map_err(|_| failed())?;
+    println!(
+        "{}",
+        lang.pick(
+            "Régie écoute ce que joue l'ordinateur. Lancez le titre, puis appuyez sur Entrée quand il est fini.\nCoupez la normalisation du volume dans le lecteur. Le son n'est pas enregistré : seules les mesures sont gardées.",
+            "Régie is listening to what the computer plays. Start the song, then press Enter when it is over.\nTurn off loudness normalisation in the player. The sound is not recorded: only the figures are kept."
+        )
+    );
+    // The time to wait is given by a file of seconds in the tests, by the keyboard otherwise.
+    match std::env::var("REGIE_LISTEN_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse::<f64>().ok())
+    {
+        Some(seconds) => std::thread::sleep(std::time::Duration::from_secs_f64(seconds)),
+        None => {
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+    }
+    if listener.failed() {
+        return Err(failed());
+    }
+    let audio = listener.stop();
+    let profile = Profile::of(name, &audio).ok_or_else(|| {
+        format!(
+            "{} {:.0} s.",
+            lang.pick(
+                "Pas assez de son pour une référence (vingt secondes au moins) : entendu",
+                "Not enough sound for a reference (twenty seconds at least): heard"
+            ),
+            audio.seconds()
+        )
+    })?;
+    let folder = reference::folder().ok_or_else(|| {
+        lang.pick("Pas de dossier où la garder.", "No folder to keep it in.")
+            .to_string()
+    })?;
+    let path = reference::save(&folder, &profile).map_err(|error| format!("{} : {error}", folder.display()))?;
+    println!(
+        "{} « {} » : {:.0} s, {} {} dB, {} {} LU, {} {} dB\n{} {}",
+        lang.pick("Référence", "Reference"),
+        profile.name,
+        profile.seconds,
+        lang.pick("largeur", "width"),
+        lang.signed(profile.width_db),
+        lang.pick("nuances", "range"),
+        lang.plain(profile.range_lu),
+        lang.pick("crêtes", "crest"),
+        lang.plain(profile.crest_db),
+        lang.pick("Gardée dans", "Kept in"),
+        path.display()
+    );
     Ok(())
 }
 
@@ -487,6 +639,15 @@ fn main() -> ExitCode {
             }
             Err(error) => {
                 eprintln!("{} : {error}", folder.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Some(name) = &parsed.listen {
+        return match listen(name, parsed.lang) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("{message}");
                 ExitCode::FAILURE
             }
         };

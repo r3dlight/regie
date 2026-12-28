@@ -69,6 +69,8 @@ regie --demo /tmp/essai && regie /tmp/essai
 | `--bpm <tempo>` | Tempo du morceau, 120 par défaut. Le son n'est pas étiré ; le tempo place l'automation, donc ne le changez pas ensuite dans l'hôte. Donné, les voix sont calées. |
 | `--align <%>` | Part du chemin que les voix font vers la grille, 50 par défaut ; 0 pour aucun. |
 | `--breaths <dB>` | Ce dont le fader d'une voix descend sur chacune de ses respirations, par des points d'automation : elles restent dans la prise, moins fortes. 6 par défaut ; 0 pour les laisser à Épure. Il faut les plugins pour les trouver. |
+| `--reference <f>` | Un morceau dont vous aimez le mix, pour y comparer le vôtre : un fichier (WAV, ou tout format que lit `ffmpeg`) ou le nom d'une référence déjà mesurée. La comparaison s'affiche après le rapport. |
+| `--listen <nom>` | Mesure ce que joue l'ordinateur (un titre en streaming) et le garde sous ce nom ; Entrée pour terminer. |
 | `--tight <%>` | Part du chemin que les instruments qui s'écartent du clic font vers lui, par un léger étirement, 100 par défaut ; 0 pour aucun. |
 | `--grid 8\|16` | Grille du calage : croches ou doubles croches (par défaut). |
 | `--voice <style>` | Traitement des voix : `naturel` (par défaut), `moderne`, `vintage`, `intime`, `parle`. |
@@ -353,3 +355,24 @@ cargo run --release -- --demo /tmp/essai && cargo run --release -- /tmp/essai
 ## Licence
 
 GPL-3.0-or-later, voir [LICENSE](LICENSE).
+
+## Morceau de référence
+
+Régie peut tenir le mix contre un morceau dont vous aimez le son. Il en mesure quatre choses :
+la répartition du son du grave à l'aigu (par tiers d'octave, de 50 Hz à 12,5 kHz), la largeur
+stéréo, les nuances (de combien le volume varie au fil du morceau) et la hauteur des crêtes.
+Le niveau d'ensemble ne compte pas. Seules ces mesures sont gardées, dans
+`~/.local/share/regie/references` ; le son ne l'est jamais. Une référence mesurée une fois sert
+pour tous les projets.
+
+Deux façons de la mesurer, dans la fenêtre (carte « Référence ») comme en ligne de commande :
+
+- **un fichier** que vous possédez (`--reference titre.flac`) ;
+- **l'écoute de ce qui joue** (`--listen "Nom du titre"`, bouton « Écouter ce qui joue ») : lancez
+  l'écoute, jouez le titre dans votre lecteur de streaming, terminez. Le son est pris à la sortie
+  de l'ordinateur par `parec` (PipeWire ou PulseAudio). Coupez la normalisation du volume dans le
+  lecteur, et ne laissez rien d'autre jouer pendant ce temps.
+
+La comparaison dit où le mix s'écarte, par zone et au demi-décibel ; elle ne change rien d'elle-même.
+Un écart de moins de 1,5 dB n'est pas signalé. Un mix avant mastering a des crêtes plus hautes
+qu'un titre publié : c'est attendu.

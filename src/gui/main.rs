@@ -9,7 +9,9 @@ use eframe::egui::{
 };
 use player::Player;
 use regie::dawproject::Band;
+use regie::listen::Listener;
 use regie::mix::{self, Mix, MixError, Options, Ride, Source, Track};
+use regie::reference::{self, Gap, Profile};
 use regie::report::{self, Lang};
 use regie::roles::{self, Reading, Role};
 use regie::session::{self, Held, Session, Standing};
@@ -156,6 +158,18 @@ struct App {
     notes_folded: bool,
     /// The spectrum of each track of the mix shown, and the range it holds sound in.
     tones: Vec<Tones>,
+    /// The songs measured so far, and the one the mix is held against.
+    references: Vec<Profile>,
+    reference: Option<String>,
+    /// The mix shown, measured the same way; worked out when a reference needs it.
+    mine: Option<Profile>,
+    /// What is being listened to, and the name it will be kept under.
+    listener: Option<Listener>,
+    listen_name: String,
+    /// A file being chosen, then read and measured, away from the window.
+    reference_file: Option<Finished<Option<Result<Profile, String>>>>,
+    /// What went wrong with the last reference, if anything.
+    reference_note: Option<String>,
 }
 
 impl App {
@@ -185,6 +199,14 @@ impl App {
             applied: None,
             notes_folded: false,
             tones: Vec::new(),
+            references: reference::folder().as_deref().map(reference::list).unwrap_or_default(),
+            // `REGIE_REFERENCE` names the one to start with, to work on the window.
+            reference: std::env::var("REGIE_REFERENCE").ok(),
+            mine: None,
+            listener: None,
+            listen_name: String::new(),
+            reference_file: None,
+            reference_note: None,
         };
         if std::env::var("REGIE_DEMO").is_ok_and(|value| value == "1") {
             app.load_demo(&context.egui_ctx);
@@ -429,6 +451,7 @@ impl App {
                         Ok(mix) => {
                             let mix = Arc::new(mix);
                             self.peaks = [overview(&mix, false), overview(&mix, true)];
+                            self.mine = None;
                             self.tones = mix
                                 .tracks
                                 .iter()
@@ -500,6 +523,304 @@ impl App {
             ctx.request_repaint();
         });
         self.picking = Some(receiver);
+    }
+
+    /// Has a song chosen with the file chooser of the desktop, then reads and measures it, all
+    /// away from the window.
+    fn pick_reference(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = channel();
+        let (ctx, lang) = (ctx.clone(), self.lang);
+        let filter = self.t("Morceau de référence", "Reference song");
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .add_filter(filter, &["wav", "flac", "mp3", "m4a", "ogg", "opus", "aiff", "aif"])
+                .pick_file();
+            let measured = picked.map(|path| {
+                let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                let audio = reference::read(&path, lang)?;
+                Profile::of(&name, &audio).ok_or_else(|| too_short(lang, audio.seconds()))
+            });
+            let _ = sender.send(measured);
+            ctx.request_repaint();
+        });
+        self.reference_file = Some(receiver);
+    }
+
+    /// Keeps a reference that was just measured, and holds the mix against it.
+    fn keep(&mut self, profile: Profile) {
+        if let Some(folder) = reference::folder() {
+            if let Err(error) = reference::save(&folder, &profile) {
+                self.reference_note = Some(format!("{} : {error}", folder.display()));
+            }
+        }
+        self.references.retain(|known| known.name != profile.name);
+        self.reference = Some(profile.name.clone());
+        self.references.push(profile);
+        self.references.sort_by_key(|profile| profile.name.to_lowercase());
+    }
+
+    /// The mix against a song whose mix is liked: choosing or measuring one, then where the two
+    /// differ.
+    fn against(&mut self, ui: &mut Ui, mix: &Mix) {
+        let lang = self.lang;
+        if let Some(measured) = self
+            .reference_file
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            self.reference_file = None;
+            match measured {
+                Some(Ok(profile)) => {
+                    self.reference_note = None;
+                    self.keep(profile);
+                }
+                Some(Err(message)) => self.reference_note = Some(message),
+                None => {}
+            }
+        }
+        if self.listener.as_mut().is_some_and(Listener::failed) {
+            self.listener = None;
+            self.reference_note = Some(
+                self.t(
+                    "L'écoute n'a pas pu démarrer : il faut `parec` (PipeWire ou PulseAudio).",
+                    "Listening could not start: `parec` is needed (PipeWire or PulseAudio).",
+                )
+                .to_string(),
+            );
+        }
+        let chosen = self
+            .reference
+            .as_ref()
+            .and_then(|name| self.references.iter().find(|profile| &profile.name == name))
+            .cloned();
+        if chosen.is_some() && self.mine.is_none() {
+            self.mine = Profile::of("mix", &mix.after);
+        }
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(caps(self.t("Référence", "Reference")));
+                if let Some(listener) = &self.listener {
+                    let seconds = listener.seconds();
+                    let heard = listener.level(0.3) > 1e-3;
+                    let (dot, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    let pulse = 0.55 + 0.45 * (ui.input(|input| input.time) * 4.0).sin() as f32;
+                    ui.painter()
+                        .circle_filled(dot.center(), 5.0, if heard { BAD.gamma_multiply(pulse) } else { TEXT_DIM });
+                    ui.label(RichText::new(clock(seconds)).monospace().size(14.0));
+                    ui.label(dim(if heard {
+                        self.t("Régie écoute ce qui joue…", "Régie is listening to what plays…")
+                    } else {
+                        self.t(
+                            "Rien ne joue pour l'instant : lancez le titre.",
+                            "Nothing is playing yet: start the song.",
+                        )
+                    }));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.listen_name)
+                            .hint_text(lang.pick("Nom du titre", "Name of the song"))
+                            .desired_width(200.0),
+                    );
+                    let ready = seconds >= reference::LEAST_SECONDS && !self.listen_name.trim().is_empty();
+                    let end = ui.add_enabled(ready, primary(self.t("Terminer et mesurer", "End and measure")));
+                    if end.on_disabled_hover_text(self.t(
+                        "Il faut un nom et au moins vingt secondes de son.",
+                        "A name and at least twenty seconds of sound are needed.",
+                    ))
+                    .clicked()
+                    {
+                        if let Some(listener) = self.listener.take() {
+                            let audio = listener.stop();
+                            match Profile::of(self.listen_name.trim(), &audio) {
+                                Some(profile) => {
+                                    self.reference_note = None;
+                                    self.keep(profile);
+                                }
+                                None => self.reference_note = Some(too_short(lang, audio.seconds())),
+                            }
+                        }
+                    }
+                    if ui.add(ghost(self.t("Annuler", "Cancel"))).clicked() {
+                        self.listener = None;
+                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+                if !self.references.is_empty() {
+                    let none = self.t("aucune", "none");
+                    let mut picked = self.reference.clone();
+                    egui::ComboBox::from_id_salt("reference")
+                        .selected_text(picked.clone().unwrap_or_else(|| none.to_string()))
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut picked, None, none);
+                            for profile in &self.references {
+                                ui.selectable_value(&mut picked, Some(profile.name.clone()), &profile.name);
+                            }
+                        });
+                    if picked != self.reference {
+                        self.reference = picked;
+                    }
+                }
+                let busy = self.reference_file.is_some();
+                if ui
+                    .add_enabled(!busy, egui::Button::new(self.t("Fichier…", "File…")))
+                    .on_hover_text(self.t(
+                        "Mesure un morceau dont vous aimez le mix, depuis un fichier (WAV, FLAC, MP3…). Seules ses mesures sont gardées ; elles serviront pour tous vos projets.",
+                        "Measures a song whose mix you like, from a file (WAV, FLAC, MP3…). Only its figures are kept; they will serve for all your projects.",
+                    ))
+                    .clicked()
+                {
+                    self.pick_reference(ui.ctx());
+                }
+                if ui
+                    .button(self.t("Écouter ce qui joue", "Listen to what plays"))
+                    .on_hover_text(self.t(
+                        "Mesure le titre que joue l'ordinateur, par exemple en streaming : lancez l'écoute, jouez le titre, puis terminez. Coupez la normalisation du volume dans le lecteur. Le son n'est pas enregistré : seules les mesures sont gardées.",
+                        "Measures the song the computer plays, from a streaming service for instance: start listening, play the song, then end. Turn off loudness normalisation in the player. The sound is not recorded: only the figures are kept.",
+                    ))
+                    .clicked()
+                {
+                    self.player.set_playing(false);
+                    match Listener::start(None) {
+                        Ok(listener) => {
+                            self.listener = Some(listener);
+                            self.listen_name.clear();
+                            self.reference_note = None;
+                        }
+                        Err(_) => {
+                            self.reference_note = Some(
+                                self.t(
+                                    "L'écoute n'a pas pu démarrer : il faut `parec` (PipeWire ou PulseAudio).",
+                                    "Listening could not start: `parec` is needed (PipeWire or PulseAudio).",
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                }
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0));
+                }
+                if let Some(note) = &self.reference_note {
+                    ui.label(RichText::new(note).color(WARN).size(12.5));
+                } else if chosen.is_none() {
+                    ui.label(dim(self.t(
+                        "Un morceau dont vous aimez le mix, pour y comparer le vôtre : équilibre, largeur, nuances.",
+                        "A song whose mix you like, to hold yours against: balance, width, dynamics.",
+                    )));
+                }
+                if let Some(profile) = &chosen {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(ghost(self.t("Oublier", "Forget")))
+                            .on_hover_text(self.t(
+                                "Retire cette référence de celles qui sont gardées.",
+                                "Takes this reference off those that are kept.",
+                            ))
+                            .clicked()
+                        {
+                            if let Some(folder) = reference::folder() {
+                                let _ = reference::remove(&folder, &profile.name);
+                            }
+                            self.references.retain(|known| known.name != profile.name);
+                            self.reference = None;
+                        }
+                    });
+                }
+            });
+            let (Some(reference), Some(mine)) = (&chosen, &self.mine) else {
+                if chosen.is_some() {
+                    ui.label(dim(self.t(
+                        "Le mix est trop court pour y être comparé (vingt secondes au moins).",
+                        "The mix is too short to be held against it (twenty seconds at least).",
+                    )));
+                }
+                return;
+            };
+            let gap = Gap::between(mine, reference);
+            ui.add_space(8.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 22.0;
+                gap_chart(ui, lang, &gap);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for (name, tip, mix_value, reference_value, unit) in [
+                        (
+                            self.t("Largeur", "Width"),
+                            self.t(
+                                "Ce qui diffère entre gauche et droite, face à ce qu'elles ont en commun. Plus le chiffre est haut, plus le mix est large.",
+                                "What differs between left and right, against what they share. The higher the figure, the wider the mix.",
+                            ),
+                            mine.width_db,
+                            reference.width_db,
+                            "dB",
+                        ),
+                        (
+                            self.t("Nuances", "Dynamics"),
+                            self.t(
+                                "De combien le volume varie au fil du morceau, des passages calmes aux passages forts.",
+                                "How far the loudness ranges along the song, from the quiet parts to the loud ones.",
+                            ),
+                            mine.range_lu,
+                            reference.range_lu,
+                            "LU",
+                        ),
+                        (
+                            self.t("Crêtes", "Peaks"),
+                            self.t(
+                                "De combien les crêtes dépassent le volume moyen. Un master dense en a peu ; un mix avant mastering en a davantage, c'est attendu.",
+                                "How far the peaks stand above the loudness. A dense master has little; a mix before mastering has more, as expected.",
+                            ),
+                            mine.crest_db,
+                            reference.crest_db,
+                            "dB",
+                        ),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let label = ui.add_sized(
+                                vec2(70.0, 18.0),
+                                egui::Label::new(RichText::new(name).color(TEXT_DIM).size(13.0)).sense(Sense::hover()),
+                            );
+                            label.on_hover_text(tip);
+                            // Left and right the same: there is no width to give a figure for.
+                            let said = |value: f64| {
+                                if unit == "dB" && value <= -50.0 {
+                                    "mono".to_string()
+                                } else {
+                                    format!("{} {unit}", lang.plain(value))
+                                }
+                            };
+                            ui.label(RichText::new(said(mix_value)).font(medium(14.0)));
+                            ui.label(dim(format!("· {} {}", lang.pick("réf.", "ref."), said(reference_value))));
+                        });
+                    }
+                    ui.add_space(4.0);
+                    let advice = gap.advice(lang, mine, reference);
+                    if advice.is_empty() {
+                        ui.label(
+                            RichText::new(self.t(
+                                "Le mix est proche de la référence partout.",
+                                "The mix is close to the reference everywhere.",
+                            ))
+                            .color(GOOD)
+                            .size(13.0),
+                        );
+                    }
+                    for line in advice {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.0, WARN);
+                            ui.label(RichText::new(line).size(13.0));
+                        });
+                    }
+                });
+            });
+        });
+        ui.add_space(8.0);
     }
 
     fn out_folder(&self) -> Option<PathBuf> {
@@ -1142,6 +1463,97 @@ fn pan(ui: &mut Ui, lang: Lang, pan: f64, given: bool, tint: Color32) -> Option<
         )
     });
     asked
+}
+
+/// Why what was read or heard is no reference.
+fn too_short(lang: Lang, seconds: f64) -> String {
+    format!(
+        "{} {}",
+        lang.pick(
+            "Pas assez de son pour une référence (vingt secondes au moins) : il y en a",
+            "Not enough sound for a reference (twenty seconds at least): there is"
+        ),
+        clock(seconds)
+    )
+}
+
+/// Where the mix has more or less sound than the reference, by third of an octave: bars up for
+/// more, down for less, on a scale of twelve decibels either way.
+fn gap_chart(ui: &mut Ui, lang: Lang, gap: &Gap) {
+    const SPAN: f32 = 12.0;
+    let width = (ui.available_width() * 0.48).clamp(320.0, 620.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 132.0), Sense::hover());
+    let plot = Rect::from_min_max(rect.min + vec2(34.0, 6.0), rect.max - vec2(4.0, 20.0));
+    let painter = ui.painter();
+    painter.rect_filled(plot, 6.0, WELL);
+    let y_of = |db: f32| plot.center().y - (db / SPAN).clamp(-1.0, 1.0) * (plot.height() * 0.5 - 4.0);
+    for (db, label) in [(SPAN, "+12"), (0.0, "0"), (-SPAN, "−12")] {
+        painter.text(
+            pos2(plot.left() - 6.0, y_of(db)),
+            Align2::RIGHT_CENTER,
+            label,
+            FontId::proportional(10.5),
+            TEXT_DIM,
+        );
+    }
+    for db in [-6.0, 6.0] {
+        painter.line_segment(
+            [pos2(plot.left(), y_of(db)), pos2(plot.right(), y_of(db))],
+            Stroke::new(1.0_f32, LINE.gamma_multiply(0.6)),
+        );
+    }
+    let (first, last) = reference::COMPARED;
+    let count = last - first + 1;
+    let step = (plot.width() - 12.0) / count as f32;
+    for band in first..=last {
+        let x = plot.left() + 6.0 + (band - first) as f32 * step;
+        let value = gap.tones[band];
+        let ink = if value.abs() < 1.5 {
+            TEXT_DIM.gamma_multiply(0.7)
+        } else if value > 0.0 {
+            ACCENT
+        } else {
+            WARN
+        };
+        let bar = Rect::from_x_y_ranges(
+            (x + 1.5)..=(x + step - 1.5),
+            if value >= 0.0 {
+                y_of(value)..=y_of(0.0)
+            } else {
+                y_of(0.0)..=y_of(value)
+            },
+        );
+        painter.rect_filled(bar.expand2(vec2(0.0, 0.5)), 2.0, ink);
+    }
+    painter.line_segment(
+        [pos2(plot.left(), y_of(0.0)), pos2(plot.right(), y_of(0.0))],
+        Stroke::new(1.0_f32, TEXT_DIM),
+    );
+    for (hertz, label) in [
+        (50.0, "50"),
+        (100.0, "100"),
+        (200.0, "200"),
+        (500.0, "500"),
+        (1_000.0, "1k"),
+        (2_000.0, "2k"),
+        (5_000.0, "5k"),
+        (10_000.0, "10k"),
+    ] {
+        if let Some(band) = regie::spectrum::band_of(hertz) {
+            let x = plot.left() + 6.0 + (band as f32 - first as f32 + 0.5) * step;
+            painter.text(
+                pos2(x, plot.bottom() + 10.0),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(10.5),
+                TEXT_DIM,
+            );
+        }
+    }
+    response.on_hover_text(lang.pick(
+        "Le son du mix face à celui de la référence, par tiers d'octave, de 50 Hz à 12,5 kHz, en dB. Barres bleues vers le haut : le mix en a plus. Barres jaunes vers le bas : il en a moins. Les niveaux d'ensemble ne comptent pas : seule la répartition est comparée. Un écart de moins de 1,5 dB ne dit rien.",
+        "The sound of the mix against that of the reference, by third of an octave, from 50 Hz to 12.5 kHz, in dB. Blue bars up: the mix has more. Yellow bars down: it has less. Overall levels do not count: only the way the sound is shared out is compared. A gap under 1.5 dB says nothing.",
+    ));
 }
 
 /// The file of a track, its spectrum by thirds of an octave (decibels under its strongest band)
@@ -2670,6 +3082,9 @@ impl eframe::App for App {
                         self.measures(ui, mix);
                     }
                     self.notices(ui, mix.as_deref());
+                    if let Some(mix) = &mix {
+                        self.against(ui, mix);
+                    }
                     ui.add_space(4.0);
                     self.tracks(ui);
                 }

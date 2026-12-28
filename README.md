@@ -65,6 +65,8 @@ regie --demo /tmp/trial && regie /tmp/trial
 | `--bpm <tempo>` | Tempo of the song, 120 by default. The sound is not stretched; the tempo places the automation, so do not change it in the host afterwards. When it is given, the vocals are put in time. |
 | `--align <%>` | Share of the way the vocals go to the grid, 50 by default; 0 for none. |
 | `--breaths <dB>` | How far the fader of a voice comes down on each of its breaths, by automation points: they stay in the take, lower. 6 by default; 0 to leave them to Épure. The plugins are needed to find them. |
+| `--reference <f>` | A song whose mix you like, to hold yours against: a file (WAV, or anything `ffmpeg` reads) or the name of a reference measured before. The comparison is printed after the report. |
+| `--listen <name>` | Measures what the computer plays (a streamed song) and keeps it under that name; Enter to end. |
 | `--tight <%>` | Share of the way the instruments that drift from the click go back to it, by a slight stretch, 100 by default; 0 for none. |
 | `--grid 8\|16` | Grid for the timing: eighth or sixteenth notes (the default). |
 | `--voice <style>` | Treatment of the vocals: `natural` (default), `modern`, `vintage`, `intimate`, `spoken`. |
@@ -332,3 +334,24 @@ synthetic song.
 ## Licence
 
 GPL-3.0-or-later, see [LICENSE](LICENSE).
+
+## Reference song
+
+Régie can hold the mix against a song whose sound you like. It measures four things of it: how
+the sound is shared out from the lows to the highs (by third of an octave, from 50 Hz to
+12.5 kHz), the stereo width, the dynamics (how far the loudness ranges along the song) and how
+high the peaks stand. The overall level does not count. Only these figures are kept, in
+`~/.local/share/regie/references`; the sound never is. A reference measured once serves every
+project.
+
+Two ways to measure it, in the window (the "Reference" card) as on the command line:
+
+- **a file** you own (`--reference song.flac`);
+- **listening to what plays** (`--listen "Name of the song"`, the "Listen to what plays" button):
+  start listening, play the song in your streaming player, end. The sound is taken at the output
+  of the computer through `parec` (PipeWire or PulseAudio). Turn off loudness normalisation in the
+  player, and let nothing else play meanwhile.
+
+The comparison says where the mix differs, by zone and to the half decibel; it changes nothing by
+itself. A gap under 1.5 dB is not reported. A mix before mastering has higher peaks than a
+released song: that is expected.
