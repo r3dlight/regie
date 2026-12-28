@@ -30,6 +30,8 @@ Options
       --align <%>         part du chemin que les voix font vers la grille (50 par défaut, 0 : aucun)
       --plate <%>         part de la réverbe à plaque Tôle sur les voix, calée sur le tempo
                           (15 par défaut, 0 pour aucune, 50 au plus)
+      --no-takes          ne pas mettre au même niveau les prises d'une piste faite de plusieurs
+                          (comping), avant le suivi du fader
       --breaths <dB>      ce dont le fader d'une voix descend sur ses respirations, qui restent
                           dans la prise (6 par défaut, 0 pour les laisser à Épure)
       --reference <f>     un morceau dont vous aimez le mix, pour y comparer le vôtre : un fichier
@@ -86,6 +88,8 @@ Options
       --align <%>         share of the way the vocals go to the grid (50 by default, 0 for none)
       --plate <%>         share of the plate reverb Tôle on the vocals, set to the tempo
                           (15 by default, 0 for none, 50 at most)
+      --no-takes          do not bring to one level the takes of a track made of several (a
+                          comp), before the fader follows
       --breaths <dB>      how far the fader of a voice comes down on its breaths, which stay in
                           the take (6 by default, 0 to leave them to Épure)
       --reference <f>     a song whose mix you like, to hold yours against: a file (WAV, or
@@ -225,6 +229,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                         .to_string());
                 }
             }
+            "--no-takes" => parsed.options.takes = false,
             "--role" => {
                 let text = value(arg)?;
                 let wrong = || {
@@ -377,6 +382,7 @@ fn source(args: &Args, name: String, path: PathBuf) -> Source {
             .rev()
             .find(|(word, _)| lower.contains(word))
             .map(|(_, pan)| *pan),
+        joins: Vec::new(),
     }
 }
 
@@ -401,7 +407,12 @@ fn run_project(args: &Args, project: &Path) -> Result<(), String> {
     let sources: Vec<Source> = session
         .entries
         .iter()
-        .filter_map(|entry| Some(source(args, entry.name.clone(), entry.stem.clone()?)))
+        .filter_map(|entry| {
+            Some(Source {
+                joins: entry.joins.clone(),
+                ..source(args, entry.name.clone(), entry.stem.clone()?)
+            })
+        })
         .collect();
     // The tempo is that of the project, so the vocals can be put in time against it.
     let bpm = if args.bpm_given { args.bpm } else { session.bpm };

@@ -56,6 +56,9 @@ pub struct Options {
     /// How far the fader of a voice comes down on its breaths, in decibels: 0 leaves them to
     /// the plugin that cleans the voice. The breaths stay, lower: needs the plugins to find them.
     pub breaths: f64,
+    /// Whether the takes of a voice made of several (a comp) are brought to one level before
+    /// the fader follows it.
+    pub takes: bool,
     /// Share of the plate reverb Tôle on the voices, from 0 (none) to 1; it needs the plugins.
     pub plate: f64,
     /// Whether the tracks go through the plugins they need, which are then written on them.
@@ -85,6 +88,7 @@ impl Default for Options {
             align: 0.0,
             breaths: 6.0,
             plate: 0.15,
+            takes: true,
             per_beat: 4,
             tight: 0.0,
             plugins: false,
@@ -272,6 +276,8 @@ pub struct Source {
     /// Where the person who mixes wants the track, from −1 (left) to 1 (right); none to let the
     /// spectra decide.
     pub pan: Option<f64>,
+    /// Where the track goes from one take to another, in seconds, when it is a comp.
+    pub joins: Vec<f64>,
 }
 
 /// What can stop the work before it starts.
@@ -337,6 +343,10 @@ pub struct Track {
     pub timed: Option<Map>,
     /// Where the voice breathes, from and to in seconds: the fader comes down there.
     pub breaths: Vec<(f64, f64)>,
+    /// Where the track goes from one take to another, in seconds, and what the fader gives each
+    /// take to bring them to one level, in decibels: one more than there are joins, or none.
+    pub joins: Vec<f64>,
+    pub takes: Vec<f64>,
     /// The plugins of the track, set, in the order the sound goes through them; the equaliser
     /// comes after.
     pub devices: Vec<Device>,
@@ -622,6 +632,8 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         aligned: None,
         timed: None,
         breaths: Vec::new(),
+        joins: source.joins.clone(),
+        takes: Vec::new(),
         devices: Vec::new(),
         treated: None,
         starts,
@@ -1344,6 +1356,78 @@ fn figures(tracks: &[Track], mix: &[Vec<f32>], rate: u32, lead: Option<(f64, f64
     }
 }
 
+/// The most a take is moved to meet the others, in decibels, and the least singing a take must
+/// hold to be judged, in seconds. Choices: past that, the takes differ by more than their level.
+const TAKE_REACH: f64 = 4.0;
+const TAKE_LEAST: f64 = 1.0;
+
+/// What brings the takes of a comp to one level: for each take, the decibels its fader is
+/// given (to the half), and the same at every tenth of a second. The level the takes are
+/// brought to is that of the middle one, by time sung; a take too short to judge is left alone.
+/// Nothing for a track that is one take, or whose takes are within half a decibel.
+fn levelled(track: &Track, length: usize) -> (Vec<f64>, Vec<f64>) {
+    let none = (Vec::new(), Vec::new());
+    if track.joins.is_empty() {
+        return none;
+    }
+    let playing = track.playing();
+    let mut edges = vec![0usize];
+    edges.extend(
+        track
+            .joins
+            .iter()
+            .map(|join| ((join / loudness::HOP).round() as usize).min(length)),
+    );
+    edges.push(length);
+    // Loudness of each take while it sings, with the time it sings for.
+    let takes: Vec<Option<(f64, f64)>> = edges
+        .windows(2)
+        .map(|edge| {
+            let (mut sum, mut count) = (0.0, 0usize);
+            for n in edge[0]..edge[1].max(edge[0]) {
+                if playing.get(n).copied().unwrap_or(false) {
+                    sum += track.power.get(n).copied().unwrap_or(0.0);
+                    count += 1;
+                }
+            }
+            let sung = count as f64 * loudness::HOP;
+            (sung >= TAKE_LEAST && sum > 0.0).then(|| (loudness::lufs(sum / count as f64), sung))
+        })
+        .collect();
+    let mut judged: Vec<(f64, f64)> = takes.iter().flatten().copied().collect();
+    if judged.len() < 2 {
+        return none;
+    }
+    judged.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let whole: f64 = judged.iter().map(|take| take.1).sum();
+    let mut sung = 0.0;
+    let middle = judged
+        .iter()
+        .find(|take| {
+            sung += take.1;
+            sung >= whole / 2.0
+        })
+        .map_or(judged[0].0, |take| take.0);
+    let moves: Vec<f64> = takes
+        .iter()
+        .map(|take| {
+            take.map_or(0.0, |(level, _)| {
+                half((middle - level).clamp(-TAKE_REACH, TAKE_REACH)) + 0.0
+            })
+        })
+        .collect();
+    if moves.iter().all(|moved| *moved == 0.0) {
+        return none;
+    }
+    let mut given = vec![0.0; length];
+    for (edge, moved) in edges.windows(2).zip(&moves) {
+        for value in &mut given[edge[0]..edge[1].max(edge[0])] {
+            *value = *moved;
+        }
+    }
+    (moves, given)
+}
+
 /// A ride at a time: its points joined by straight lines, in decibels.
 fn ride_at(points: &[(f64, f64)], time: f64) -> f64 {
     let next = points.partition_point(|point| point.0 < time);
@@ -1572,7 +1656,30 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
 
     // The rides. Those of the other tracks must leave each as loud as it was on the whole, or
     // they would undo the balance.
+    // A voice made of several takes first has them brought to one level: the fader then follows
+    // the singing, not the day each take was sung on. The rides are worked out as if that were
+    // done, and what was given to each take is added to them.
+    let mut given = vec![Vec::new(); tracks.len()];
+    if options.takes {
+        for (track, given) in tracks.iter_mut().zip(given.iter_mut()) {
+            if matches!(track.role, Role::Lead | Role::Backing) && track.sounds() {
+                (track.takes, *given) = levelled(track, length);
+            }
+        }
+    }
+    let plain: Vec<Vec<f64>> = tracks.iter().map(|track| track.power.clone()).collect();
+    for (track, given) in tracks.iter_mut().zip(&given) {
+        for (power, moved) in track.power.iter_mut().zip(given) {
+            *power *= gain(*moved);
+        }
+    }
     let mut curves = rides(&tracks, options, length);
+    for ((track, power), (curve, given)) in tracks.iter_mut().zip(plain).zip(curves.iter_mut().zip(&given)) {
+        track.power = power;
+        for (value, moved) in curve.iter_mut().zip(given) {
+            *value += moved;
+        }
+    }
     for (track, curve) in tracks
         .iter()
         .zip(curves.iter_mut())
@@ -1739,6 +1846,7 @@ mod tests {
                 role: roles::from_name(name),
                 near: false,
                 pan: None,
+                joins: Vec::new(),
             }
         }
 
@@ -2037,6 +2145,71 @@ mod tests {
     }
 
     #[test]
+    fn the_takes_of_a_comp_are_brought_to_one_level() {
+        // A voice of three takes: the second sung 6 dB lower, the third 3 dB louder.
+        let folder = Folder::new("takes");
+        let rate = 48_000u32;
+        let voice: Vec<f32> = (0..rate as usize * 30)
+            .map(|n| {
+                let time = n as f64 / rate as f64;
+                let level = if time < 10.0 {
+                    0.2
+                } else if time < 20.0 {
+                    0.1
+                } else {
+                    0.283
+                };
+                // Phrases of two seconds with half a second of silence.
+                let sings = time % 2.5 < 2.0;
+                (if sings { level } else { 0.0 } * (std::f64::consts::TAU * 220.0 * time).sin()) as f32
+            })
+            .collect();
+        let bed: Vec<f32> = (0..rate as usize * 30)
+            .map(|n| (0.1 * (std::f64::consts::TAU * 110.0 * n as f64 / rate as f64).sin()) as f32)
+            .collect();
+        let mut sources = vec![
+            folder.add(
+                "voix",
+                &Audio {
+                    channels: vec![voice],
+                    rate,
+                },
+            ),
+            folder.add(
+                "basse",
+                &Audio {
+                    channels: vec![bed],
+                    rate,
+                },
+            ),
+        ];
+        sources[0].joins = vec![10.0, 20.0];
+        let options = Options {
+            ride: Ride::None,
+            plugins: false,
+            ..Options::default()
+        };
+        let mix = mix(&sources, &options).unwrap();
+        let voice = by_name(&mix, "voix");
+        assert_eq!(
+            voice.takes,
+            [0.0, 4.0, -3.0],
+            "the middle take stays, the others meet it within reach"
+        );
+        assert!((ride_at(&voice.ride, 5.0)).abs() < 0.01);
+        assert!((ride_at(&voice.ride, 15.0) - 4.0).abs() < 0.01);
+        assert!((ride_at(&voice.ride, 25.0) + 3.0).abs() < 0.01);
+        // The fader has moved within a few tenths of a second of the join.
+        assert!((ride_at(&voice.ride, 9.7)).abs() < 0.01 && (ride_at(&voice.ride, 10.3) - 4.0).abs() < 0.01);
+        // Without the joins, or when it is not asked, nothing of the kind.
+        sources[0].joins.clear();
+        assert!(by_name(&super::mix(&sources, &options).unwrap(), "voix")
+            .ride
+            .iter()
+            .all(|point| point.1 == 0.0));
+    }
+
+    #[test]
     fn the_fader_comes_down_on_a_breath_and_only_there() {
         let points = vec![(0.0, 1.0), (10.0, 1.0)];
         let out = dipped(&points, &[(4.0, 4.5)], 6.0);
@@ -2261,6 +2434,7 @@ mod tests {
             role: Role::Other,
             near: false,
             pan: None,
+            joins: Vec::new(),
         }];
         assert!(matches!(
             mix(&missing, &Options::default()),

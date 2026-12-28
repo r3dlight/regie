@@ -278,6 +278,7 @@ impl App {
                     role,
                     near: reading == Reading::Near,
                     pan: None,
+                    joins: entry.joins.clone(),
                 })
             })
             .collect();
@@ -381,6 +382,7 @@ impl App {
                 role,
                 near: reading == Reading::Near,
                 pan: None,
+                joins: Vec::new(),
             });
         }
         if self.sources.len() == before {
@@ -2068,6 +2070,10 @@ impl App {
                                 if let Some(said) = report::timing(lang, track).filter(|_| track.timed.is_some()) {
                                     chip(ui, lang.pick("Recalée", "In time"), ACCENT, false).on_hover_text(said);
                                 }
+                                if let Some(said) = report::takes(lang, track) {
+                                    let text = format!("{} {}", track.takes.len(), lang.pick("prises", "takes"));
+                                    chip(ui, &text, ACCENT, false).on_hover_text(said);
+                                }
                                 if let Some(said) = report::breaths(lang, track) {
                                     let text =
                                         format!("{} {}", track.breaths.len(), lang.pick("respirations", "breaths"));
@@ -2330,6 +2336,23 @@ impl App {
                 changed = true;
             }
             ui.add_space(2.0);
+            changed |= toggle(
+                ui,
+                lang,
+                &mut self.options.takes,
+                lang.pick("Niveler les prises", "Level the takes"),
+                &Help::new(
+                    lang,
+                    (
+                        "Quand une voix est faite de morceaux de plusieurs prises (comping), chaque prise est d'abord ramenée au niveau des autres, par un palier du fader à chaque raccord (4 dB au plus). Le suivi du fader se fait ensuite sur une voix homogène.",
+                        "When a vocal is made of pieces of several takes (a comp), each take is first brought to the level of the others, by a step of the fader at each join (4 dB at most). The fader then follows an even vocal.",
+                    ),
+                    (
+                        "Deux prises ne sont jamais chantées au même niveau ni à la même distance du micro : sans cela, le volume saute à chaque raccord. Ne sert que pour un projet Bitwig ouvert, où les raccords sont connus.",
+                        "Two takes are never sung at the same level or at the same distance from the microphone: without this, the loudness jumps at each join. Only of use for an opened Bitwig project, where the joins are known.",
+                    ),
+                ),
+            );
             if self.options.ride != Ride::None {
                 changed |= slide(
                     ui,

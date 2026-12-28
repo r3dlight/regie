@@ -207,6 +207,9 @@ pub struct Entry {
     pub standing: Standing,
     /// Where its sound was laid flat, once [`Session::write_stems`] has run.
     pub stem: Option<PathBuf>,
+    /// Where the track goes from one take to another, in seconds: a comp. Empty for a track
+    /// that plays one recording from end to end.
+    pub joins: Vec<f64>,
 }
 
 pub struct Session {
@@ -235,6 +238,24 @@ struct Fade {
     at: f64,
     length: f64,
     rising: bool,
+}
+
+/// Where the plays of a track go from one take to another, in seconds: the next one is another
+/// file, or the same file somewhere else than where the last one would have got to. A clip only
+/// cut in two, each half playing on, is no join.
+fn joins(plays: &[Play], bpm: f64) -> Vec<f64> {
+    let seconds_per_beat = 60.0 / bpm;
+    let mut order: Vec<&Play> = plays.iter().collect();
+    order.sort_by(|a, b| a.from.total_cmp(&b.from));
+    let mut joins = Vec::new();
+    for pair in order.windows(2) {
+        let (last, next) = (pair[0], pair[1]);
+        let reached = last.seconds + (next.from - last.from) * seconds_per_beat;
+        if next.file != last.file || (next.seconds - reached).abs() > 0.02 {
+            joins.push(next.from * seconds_per_beat);
+        }
+    }
+    joins
 }
 
 /// The host is taken to play a sound unstretched when its length in beats and in seconds agree
@@ -432,6 +453,11 @@ impl Session {
             entries.push(Entry {
                 id,
                 name: track.attr("name").unwrap_or_default().to_string(),
+                joins: if standing == Standing::Mixed {
+                    joins(&plays, bpm)
+                } else {
+                    Vec::new()
+                },
                 standing,
                 stem: None,
             });
@@ -1012,6 +1038,7 @@ mod tests {
                     role: if entry.name == "Voix" { Role::Lead } else { Role::Keys },
                     near: false,
                     pan: None,
+                    joins: entry.joins.clone(),
                 })
             })
             .collect();

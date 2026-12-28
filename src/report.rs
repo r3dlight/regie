@@ -556,6 +556,27 @@ pub fn device(lang: Lang, device: &Device) -> String {
     }
 }
 
+/// The takes of a comp brought to one level, in a line; nothing if the track is one take or its
+/// takes were close already.
+pub fn takes(lang: Lang, track: &Track) -> Option<String> {
+    let least = track.takes.iter().copied().fold(f64::INFINITY, f64::min);
+    let most = track.takes.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (!track.takes.is_empty()).then(|| {
+        format!(
+            "{} {} {} {} {} {} dB",
+            lang.pick("Prises :", "Takes:"),
+            track.takes.len(),
+            lang.pick(
+                "prises mises au même niveau au fader, de",
+                "takes brought to one level on the fader, by"
+            ),
+            lang.signed(least),
+            lang.pick("à", "to"),
+            lang.signed(most)
+        )
+    })
+}
+
 /// The breaths the fader comes down on, in a line; nothing if there is none.
 pub fn breaths(lang: Lang, track: &Track) -> Option<String> {
     let first = track.breaths.first()?;
@@ -625,6 +646,7 @@ pub fn timing(lang: Lang, track: &Track) -> Option<String> {
 /// Everything done to a track before the faders: its timing, then its plugins in order.
 pub fn treatment(lang: Lang, track: &Track) -> Vec<String> {
     let mut lines: Vec<String> = timing(lang, track).into_iter().collect();
+    lines.extend(takes(lang, track));
     lines.extend(breaths(lang, track));
     lines.extend(track.devices.iter().map(|plugin| device(lang, plugin)));
     lines
