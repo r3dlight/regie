@@ -53,17 +53,32 @@ const JUMP: f64 = 10.0;
 /// Bars of the overview of the song under the tracks.
 const OVERVIEW: usize = 480;
 
-/// Widths of the columns that give way when the window is narrow.
+/// Widths of the columns that give way when the window is narrow. Under a certain width a track
+/// takes two lines: what it is and where it sits, then what was done to it.
 struct Columns {
     name: f32,
     fader: f32,
     filters: f32,
     ride: f32,
+    stacked: bool,
 }
 
 impl Columns {
     fn for_width(width: f32) -> Self {
-        let free = (width - 14.0 - ROLE_WIDTH - PAN_WIDTH - TONES_WIDTH - REMOVE_WIDTH).max(540.0);
+        let free = width - 14.0 - ROLE_WIDTH - PAN_WIDTH - TONES_WIDTH - REMOVE_WIDTH;
+        if free < 540.0 {
+            let first = (width - 14.0 - ROLE_WIDTH - PAN_WIDTH - REMOVE_WIDTH).max(260.0);
+            let second = (width - 14.0 - TONES_WIDTH - 8.0).max(240.0);
+            let name = (first * 0.55).max(130.0);
+            let ride = (second * 0.34).clamp(110.0, 200.0);
+            return Self {
+                name,
+                fader: first - name,
+                filters: second - ride,
+                ride,
+                stacked: true,
+            };
+        }
         let name = (free * 0.24).clamp(140.0, 340.0);
         let fader = (free * 0.2).clamp(140.0, 230.0);
         let filters = (free * 0.36).clamp(130.0, 460.0);
@@ -72,6 +87,15 @@ impl Columns {
             fader,
             filters,
             ride: (free - name - fader - filters).max(110.0),
+            stacked: false,
+        }
+    }
+
+    fn height(&self) -> f32 {
+        if self.stacked {
+            2.0 * ROW_HEIGHT
+        } else {
+            ROW_HEIGHT
         }
     }
 }
@@ -154,8 +178,9 @@ struct App {
     opened: u32,
     /// When the mix heard was last replaced by one made with new settings.
     applied: Option<Instant>,
-    /// Whether the remarks are folded away.
-    notes_folded: bool,
+    /// What the middle of the window shows, and whether the settings stand beside it.
+    view: View,
+    settings_shown: bool,
     /// The spectrum of each track of the mix shown, and the range it holds sound in.
     tones: Vec<Tones>,
     /// The songs measured so far, and the one the mix is held against.
@@ -174,9 +199,24 @@ struct App {
     refused: Vec<(String, Lever)>,
 }
 
+/// What the middle of the window shows under the figures of the mix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Tracks,
+    Remarks,
+    Reference,
+}
+
 impl App {
     fn new(context: &eframe::CreationContext<'_>, lang: Lang, inputs: Vec<PathBuf>) -> Self {
         style(&context.egui_ctx);
+        // `REGIE_ZOOM` scales the whole window, for a screen it reads too small or too large on.
+        if let Some(zoom) = std::env::var("REGIE_ZOOM")
+            .ok()
+            .and_then(|zoom| zoom.parse::<f32>().ok())
+        {
+            context.egui_ctx.set_zoom_factor(zoom.clamp(0.5, 2.5));
+        }
         let mut app = Self {
             lang,
             sources: Vec::new(),
@@ -199,7 +239,13 @@ impl App {
             opening: None,
             opened: 0,
             applied: None,
-            notes_folded: false,
+            // `REGIE_VIEW` and `REGIE_SETTINGS` say what to start on, to work on the window.
+            view: match std::env::var("REGIE_VIEW").as_deref() {
+                Ok("remarks") => View::Remarks,
+                Ok("reference") => View::Reference,
+                _ => View::Tracks,
+            },
+            settings_shown: std::env::var("REGIE_SETTINGS").map_or(true, |value| value != "0"),
             tones: Vec::new(),
             references: reference::folder().as_deref().map(reference::list).unwrap_or_default(),
             // `REGIE_REFERENCE` names the one to start with, to work on the window.
@@ -603,7 +649,7 @@ impl App {
         }
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(caps(self.t("Référence", "Reference")));
                 if let Some(listener) = &self.listener {
@@ -802,7 +848,12 @@ impl App {
                             ui.label(dim(format!("· {} {}", lang.pick("réf.", "ref."), said(reference_value))));
                         });
                     }
-                    ui.add_space(4.0);
+                });
+            });
+            {
+                {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.add_space(10.0);
                     let advice = gap.advice(lang, mine, reference);
                     if advice.is_empty() {
                         ui.label(
@@ -826,41 +877,55 @@ impl App {
                     let proposals = gap.proposals(lang, mine, reference);
                     let mut act = None;
                     if !proposals.is_empty() {
-                        ui.add_space(6.0);
+                        ui.add_space(12.0);
                         ui.label(caps(self.t("Pour s'en rapprocher", "To come closer to it")));
+                        ui.label(dim(self.t(
+                            "Chaque proposition se prend ou se laisse ; ce qui est appliqué s'entend aussitôt et s'annule d'un clic.",
+                            "Each proposal is yours to take or leave; what is applied is heard at once and undone in one click.",
+                        )));
+                        ui.add_space(2.0);
                     }
                     for proposal in &proposals {
                         let refused = self
                             .refused
                             .iter()
                             .any(|(name, lever)| name == &reference.name && *lever == proposal.lever);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.spacing_mut().button_padding = vec2(10.0, 3.0);
-                            let ink = if refused { TEXT_DIM } else { TEXT };
-                            ui.label(RichText::new(&proposal.text).size(13.0).color(ink));
-                            if refused {
-                                ui.label(dim(self.t("· refusée", "· turned down")));
-                                if ui.add(ghost(self.t("Reproposer", "Propose again"))).clicked() {
-                                    act = Some((proposal.lever, 0.0));
-                                }
-                            } else {
-                                let apply = ui.add(primary(self.t("Appliquer", "Apply"))).on_hover_text(self.t(
-                                    "Applique ce changement au mix, qui est mesuré à nouveau. C'est un pas vers la référence, pas tout l'écart d'un coup : s'il en reste, Régie le reproposera. Le changement se voit dans les filtres de chaque piste et reste modifiable dans Bitwig.",
-                                    "Applies this change to the mix, which is measured again. It is a step towards the reference, not the whole gap at once: if some is left, Régie will propose again. The change shows in the filters of each track and can still be changed in Bitwig.",
-                                ));
-                                if apply.clicked() {
-                                    act = Some((proposal.lever, proposal.change));
-                                }
-                                let refuse = ui.button(self.t("Refuser", "Turn down")).on_hover_text(self.t(
+                        egui::Frame::new()
+                            .fill(WELL)
+                            .corner_radius(9.0)
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.spacing_mut().button_padding = vec2(12.0, 4.0);
+                                    if refused {
+                                        if ui.add(ghost(self.t("Reproposer", "Propose again"))).clicked() {
+                                            act = Some((proposal.lever, 0.0));
+                                        }
+                                        ui.label(dim(self.t("refusée", "turned down")));
+                                    } else {
+                                        let refuse = ui.button(self.t("Refuser", "Turn down")).on_hover_text(self.t(
                                     "Laisse le mix comme il est sur ce point, et ne le propose plus pour cette référence.",
                                     "Leaves the mix as it is on this point, and no longer proposes it for this reference.",
-                                ));
-                                if refuse.clicked() {
-                                    self.refused.push((reference.name.clone(), proposal.lever));
-                                }
-                            }
-                        });
+                                        ));
+                                        if refuse.clicked() {
+                                            self.refused.push((reference.name.clone(), proposal.lever));
+                                        }
+                                        let apply = ui.add(primary(self.t("Appliquer", "Apply"))).on_hover_text(self.t(
+                                    "Applique ce changement au mix, qui est mesuré à nouveau. C'est un pas vers la référence, pas tout l'écart d'un coup : s'il en reste, Régie le reproposera. Le changement se voit dans les filtres de chaque piste et reste modifiable dans Bitwig.",
+                                    "Applies this change to the mix, which is measured again. It is a step towards the reference, not the whole gap at once: if some is left, Régie will propose again. The change shows in the filters of each track and can still be changed in Bitwig.",
+                                        ));
+                                        if apply.clicked() {
+                                            act = Some((proposal.lever, proposal.change));
+                                        }
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                                        let ink = if refused { TEXT_DIM } else { TEXT };
+                                        ui.label(RichText::new(&proposal.text).size(13.5).color(ink));
+                                    });
+                                });
+                            });
                     }
                     // What was taken so far, and the way back.
                     let toward = self.options.toward;
@@ -909,8 +974,8 @@ impl App {
                         }
                         None => {}
                     }
-                });
-            });
+                }
+            }
         });
         ui.add_space(8.0);
     }
@@ -1280,7 +1345,7 @@ fn icon() -> egui::IconData {
 
 /// A choice between a few words, side by side in one box. Returns the one clicked.
 fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)]) -> Option<T> {
-    let (pad, height, gap) = (11.0, 27.0, 2.0);
+    let (pad, height, gap): (f32, f32, f32) = (11.0, 27.0, 2.0);
     let galleys: Vec<_> = choices
         .iter()
         .map(|(value, label)| {
@@ -1292,9 +1357,11 @@ fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)]
             ui.painter().layout_no_wrap(label.to_string(), font, ink)
         })
         .collect();
-    let width: f32 = galleys.iter().map(|galley| galley.size().x + 2.0 * pad).sum::<f32>()
-        + gap * (choices.len().saturating_sub(1)) as f32
-        + 2.0 * gap;
+    // The choices are drawn closer together when the place is short of room for them.
+    let gaps = gap * (choices.len().saturating_sub(1)) as f32 + 2.0 * gap;
+    let words: f32 = galleys.iter().map(|galley| galley.size().x).sum();
+    let pad = ((ui.available_width() - words - gaps) / (2.0 * choices.len().max(1) as f32)).clamp(4.0, pad);
+    let width: f32 = words + 2.0 * pad * choices.len() as f32 + gaps;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height + 2.0 * gap), Sense::click());
     let pointer = response.hover_pos();
     ui.painter().rect_filled(rect, 9.0, WELL);
@@ -1316,6 +1383,68 @@ fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)]
             clicked = Some(*value);
         }
     }
+    clicked
+}
+
+/// The views of a panel as tabs on a line: the one shown is underlined, and each may carry a
+/// small mark that says what it holds.
+fn tabs<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str, Option<(String, Color32)>)]) -> Option<T> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (value, label, mark) in choices {
+            let chosen = *value == current;
+            let font = if chosen {
+                medium(14.5)
+            } else {
+                FontId::proportional(14.5)
+            };
+            let text = ui.painter().layout_no_wrap(label.to_string(), font.clone(), TEXT);
+            let mark = mark.as_ref().map(|(said, tint)| {
+                let ink = mixed(TEXT, *tint, 0.45);
+                (ui.painter().layout_no_wrap(said.clone(), medium(11.0), ink), *tint, ink)
+            });
+            let width = 24.0 + text.size().x + mark.as_ref().map_or(0.0, |(said, _, _)| said.size().x + 19.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let ink = if chosen {
+                TEXT
+            } else if response.hovered() {
+                mixed(TEXT, TEXT_DIM, 0.4)
+            } else {
+                TEXT_DIM
+            };
+            let painter = ui.painter();
+            if response.hovered() && !chosen {
+                painter.rect_filled(rect.shrink2(vec2(0.0, 4.0)), 7.0, CARD);
+            }
+            painter.text(
+                pos2(rect.left() + 12.0, rect.center().y - 1.0),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                ink,
+            );
+            if let Some((said, tint, ink)) = mark {
+                let pill = Rect::from_min_size(
+                    pos2(rect.left() + 12.0 + text.size().x + 8.0, rect.center().y - 10.0),
+                    vec2(said.size().x + 11.0, 18.0),
+                );
+                painter.rect_filled(pill, 9.0, mixed(CARD, tint, 0.22));
+                painter.galley(pill.center() - said.size() * 0.5, said, ink);
+            }
+            if chosen {
+                let under = Rect::from_min_max(
+                    pos2(rect.left() + 8.0, rect.bottom() - 3.0),
+                    pos2(rect.right() - 8.0, rect.bottom()),
+                );
+                painter.rect_filled(under, 1.5, ACCENT);
+            }
+            if response.clicked() && !chosen {
+                clicked = Some(*value);
+            }
+        }
+    });
     clicked
 }
 
@@ -1911,7 +2040,8 @@ impl App {
 
     /// What the person who mixes should know before listening: what becomes of the project, and
     /// what the mix found. One box, which folds.
-    fn notices(&mut self, ui: &mut Ui, mix: Option<&Mix>) {
+    /// What the listener should know about the project and the mix, each with its colour.
+    fn remarks(&self, mix: Option<&Mix>) -> Vec<(Color32, String)> {
         let lang = self.lang;
         let mut lines: Vec<(Color32, String)> = Vec::new();
         if let Some(project) = &self.project {
@@ -1958,46 +2088,111 @@ impl App {
         if let Some(mix) = mix {
             lines.extend(report::warnings(lang, mix).into_iter().map(|warning| (WARN, warning)));
         }
+        lines
+    }
+
+    fn notices(&self, ui: &mut Ui, lines: &[(Color32, String)]) {
         if lines.is_empty() {
+            ui.add_space(28.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(self.t("Rien à signaler", "Nothing to report")).font(medium(16.0)));
+                ui.label(dim(self.t(
+                    "Ni les pistes ni le mix n'appellent de remarque.",
+                    "Neither the tracks nor the mix call for a remark.",
+                )));
+            });
             return;
         }
-        let warnings = lines.iter().filter(|(tint, _)| *tint == WARN).count();
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.horizontal(|ui| {
-                ui.label(caps(self.t("Remarques", "Remarks")));
-                chip(
-                    ui,
-                    &lines.len().to_string(),
-                    if warnings > 0 { WARN } else { ACCENT },
-                    false,
-                );
+        for (tint, line) in lines {
+            egui::Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0_f32, LINE))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (mark, _) = ui.allocate_exact_size(vec2(4.0, 20.0), Sense::hover());
+                        ui.painter().rect_filled(mark, 2.0, *tint);
+                        let kind = if *tint == WARN {
+                            self.t("À vérifier", "To check")
+                        } else {
+                            self.t("À savoir", "To know")
+                        };
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(caps(kind).color(mixed(TEXT_DIM, *tint, 0.6)));
+                            ui.add(egui::Label::new(RichText::new(line).size(14.0).color(TEXT)).wrap());
+                        });
+                    });
+                });
+        }
+    }
+
+    /// The tabs of the middle of the window, and beside them the way to fold the settings away.
+    fn views(&mut self, ui: &mut Ui, remarks: &[(Color32, String)]) {
+        let warnings = remarks.iter().filter(|(tint, _)| *tint == WARN).count();
+        let short = |name: &str| {
+            if name.chars().count() > 22 {
+                format!("{}…", name.chars().take(21).collect::<String>())
+            } else {
+                name.to_string()
+            }
+        };
+        let choices = [
+            (
+                View::Tracks,
+                self.t("Pistes", "Tracks"),
+                Some((self.sources.len().to_string(), TEXT_DIM)),
+            ),
+            (
+                View::Remarks,
+                self.t("Remarques", "Remarks"),
+                (!remarks.is_empty()).then(|| (remarks.len().to_string(), if warnings > 0 { WARN } else { ACCENT })),
+            ),
+            (
+                View::Reference,
+                self.t("Référence", "Reference"),
+                match (&self.listener, &self.reference) {
+                    (Some(_), _) => Some((self.t("écoute", "listening").to_string(), BAD)),
+                    (None, Some(name)) => Some((short(name), ACCENT)),
+                    (None, None) => None,
+                },
+            ),
+        ];
+        let line = ui
+            .horizontal(|ui| {
+                if let Some(view) = tabs(ui, self.view, &choices) {
+                    self.view = view;
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let word = if self.notes_folded {
-                        self.t("Afficher", "Show")
+                    let word = if self.settings_shown {
+                        self.t("Masquer les réglages", "Hide the settings")
                     } else {
-                        self.t("Masquer", "Hide")
+                        self.t("Afficher les réglages", "Show the settings")
                     };
-                    ui.spacing_mut().button_padding = vec2(8.0, 2.0);
-                    if ui.add(ghost(word)).clicked() {
-                        self.notes_folded = !self.notes_folded;
+                    ui.spacing_mut().button_padding = vec2(8.0, 3.0);
+                    if ui
+                        .add(ghost(word))
+                        .on_hover_text(self.t(
+                            "Replie le panneau des réglages pour laisser toute la largeur aux pistes.",
+                            "Folds the settings away to leave the whole width to the tracks.",
+                        ))
+                        .clicked()
+                    {
+                        self.settings_shown = !self.settings_shown;
                     }
                 });
-            });
-            if self.notes_folded {
-                return;
-            }
-            for (tint, line) in &lines {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (dot, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 3.5, *tint);
-                    ui.add(egui::Label::new(RichText::new(line).size(13.5).color(mixed(TEXT, TEXT_DIM, 0.35))).wrap());
-                });
-            }
-        });
-        ui.add_space(2.0);
+            })
+            .response
+            .rect;
+        let under = Rect::from_min_max(
+            pos2(line.left(), line.bottom() - 1.0),
+            pos2(ui.max_rect().right(), line.bottom()),
+        );
+        ui.painter().rect_filled(under, 0.0, LINE);
+        ui.add_space(6.0);
     }
 
     fn header(&self, ui: &mut Ui, columns: &Columns) {
@@ -2018,9 +2213,11 @@ impl App {
             column(self.t("Rôle", "Role"), ROLE_WIDTH);
             column("Fader", columns.fader);
             column(self.t("Panoramique", "Pan"), PAN_WIDTH);
-            column(self.t("Fréquences", "Frequencies"), TONES_WIDTH);
-            column(self.t("Plugins et filtres", "Plugins and filters"), columns.filters);
-            column(self.t("Suivi du fader", "Fader moves"), columns.ride);
+            if !columns.stacked {
+                column(self.t("Fréquences", "Frequencies"), TONES_WIDTH);
+                column(self.t("Plugins et filtres", "Plugins and filters"), columns.filters);
+                column(self.t("Suivi du fader", "Fader moves"), columns.ride);
+            }
         });
     }
 
@@ -2044,217 +2241,231 @@ impl App {
                     .filter(|_| source.role == Role::Other)
                     .map_or(source.role, |track| track.role);
                 let tint = colour(role.colour());
-                let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_HEIGHT));
+                let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), columns.height()));
                 let hovered = ui.rect_contains_pointer(row);
                 ui.painter()
                     .rect_filled(row, 10.0, if hovered { ROW_HOVER } else { CARD });
                 ui.painter()
                     .rect_stroke(row, 10.0, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
-                let stripe = Rect::from_min_size(row.min + vec2(5.0, 11.0), vec2(4.0, ROW_HEIGHT - 22.0));
+                let stripe = Rect::from_min_size(row.min + vec2(5.0, 11.0), vec2(4.0, columns.height() - 22.0));
                 ui.painter().rect_filled(stripe, 2.0, tint);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.set_height(ROW_HEIGHT);
-                    ui.add_space(14.0);
-
-                    // Name, and under it what the file is.
-                    let (cell, response) = ui.allocate_exact_size(vec2(columns.name, ROW_HEIGHT), Sense::hover());
-                    let silent = measured.is_some_and(|track| track.loudness.is_none());
-                    let painter = ui
-                        .painter()
-                        .with_clip_rect(Rect::from_min_max(cell.min, cell.max - vec2(8.0, 0.0)));
-                    painter.text(
-                        cell.left_center() - vec2(0.0, 9.0),
-                        Align2::LEFT_CENTER,
-                        &source.name,
-                        medium(15.0),
-                        if silent { TEXT_DIM } else { TEXT },
-                    );
-                    let detail = match measured {
-                        Some(track) => match track.loudness {
-                            Some(loudness) => format!(
-                                "{} · {} LUFS",
-                                if track.channels == 1 {
-                                    "mono"
-                                } else {
-                                    lang.pick("stéréo", "stereo")
-                                },
-                                lang.plain(loudness)
-                            ),
-                            None => lang.pick("silence : hors du mix", "silent: left out").to_string(),
-                        },
-                        None => lang.pick("en cours de lecture…", "being read…").to_string(),
-                    };
-                    let mut notes: Vec<String> = Vec::new();
-                    if let Some(track) = measured {
-                        notes.push(format!(
-                            "{} · {} Hz · {} {} dBFS",
-                            clock(track.seconds),
-                            track.rate,
-                            lang.pick("crête", "peak"),
-                            lang.plain(track.peak_db)
-                        ));
-                        notes.extend(
-                            track
-                                .remarks
-                                .iter()
-                                .map(|note| format!("• {}", report::remark(lang, track, note))),
+                let audible = measured.filter(|track| track.loudness.is_some());
+                // What was done to the track: beside the rest, or under it in a narrow window.
+                let done = |ui: &mut Ui| match audible {
+                    Some(track) => {
+                        let held = self.tones.iter().find(|(path, _, _)| *path == track.path);
+                        tones(ui, lang, held.map(|(_, tones, range)| (tones, *range)), tint);
+                        let layout = Layout::left_to_right(Align::Center);
+                        // The chips stay in their column: what does not fit is cut off, and each
+                        // still says what it is under the pointer.
+                        let (rect, _) = ui.allocate_exact_size(vec2(columns.filters, ROW_HEIGHT), Sense::hover());
+                        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+                        cell.set_clip_rect(rect.shrink2(vec2(2.0, 0.0)).intersect(ui.clip_rect()));
+                        {
+                            let ui = &mut cell;
+                            ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+                            if track.bands.is_empty() && track.devices.is_empty() && track.timed.is_none() {
+                                ui.label(dim("–"));
+                            }
+                            if let Some(said) = report::timing(lang, track).filter(|_| track.timed.is_some()) {
+                                chip(ui, lang.pick("Recalée", "In time"), ACCENT, false).on_hover_text(said);
+                            }
+                            if let Some(said) = report::takes(lang, track) {
+                                let text = format!("{} {}", track.takes.len(), lang.pick("prises", "takes"));
+                                chip(ui, &text, ACCENT, false).on_hover_text(said);
+                            }
+                            if let Some(said) = report::breaths(lang, track) {
+                                let text = format!("{} {}", track.breaths.len(), lang.pick("respirations", "breaths"));
+                                chip(ui, &text, ACCENT, false).on_hover_text(said);
+                            }
+                            for device in &track.devices {
+                                chip(ui, device.name, GOOD, false).on_hover_text(plain(report::device(lang, device)));
+                            }
+                            for band in &track.bands {
+                                match *band {
+                                    Band::HighPass { frequency } => chip(ui, &report::hertz(frequency), TEXT_DIM, true)
+                                        .on_hover_text(
+                                            lang.pick(
+                                                "Coupe-bas, 12 dB par octave",
+                                                "High-pass filter, 12 dB per octave",
+                                            ),
+                                        ),
+                                    Band::Shelf {
+                                        frequency,
+                                        gain_db,
+                                        high,
+                                    } => chip(
+                                        ui,
+                                        &format!(
+                                            "{} dB {} {}",
+                                            lang.signed(gain_db),
+                                            if high { ">" } else { "<" },
+                                            report::hertz(frequency)
+                                        ),
+                                        ACCENT,
+                                        false,
+                                    )
+                                    .on_hover_text(if high {
+                                        lang.pick("Plateau dans l'aigu", "High shelf")
+                                    } else {
+                                        lang.pick("Plateau dans le grave", "Low shelf")
+                                    }),
+                                    Band::Bell { frequency, gain_db, q } => chip(
+                                        ui,
+                                        &format!("{} dB · {}", lang.signed(gain_db), report::hertz(frequency)),
+                                        WARN,
+                                        false,
+                                    )
+                                    .on_hover_text(format!(
+                                        "{} (Q {})",
+                                        lang.pick("Coupe en cloche pour faire de la place", "Bell cut to make room"),
+                                        lang.plain(q)
+                                    )),
+                                };
+                            }
+                        }
+                        ride(
+                            ui,
+                            lang,
+                            &track.ride,
+                            track.seconds,
+                            playhead.filter(|_| self.player.playing()),
+                            tint,
+                            columns.ride,
                         );
                     }
-                    let after_detail = painter.text(
-                        cell.left_center() + vec2(0.0, 10.0),
-                        Align2::LEFT_CENTER,
-                        detail,
-                        FontId::proportional(12.0),
-                        TEXT_DIM,
-                    );
-                    if measured.is_some_and(|track| !track.remarks.is_empty()) {
-                        painter.circle_filled(pos2(after_detail.right() + 9.0, after_detail.center().y), 3.5, WARN);
+                    None => {
+                        ui.allocate_exact_size(
+                            vec2(TONES_WIDTH + columns.filters + columns.ride, ROW_HEIGHT),
+                            Sense::hover(),
+                        );
                     }
-                    if !notes.is_empty() {
-                        response.on_hover_text(notes.join("\n"));
-                    }
+                };
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.set_height(ROW_HEIGHT);
+                        ui.add_space(14.0);
 
-                    // The role, which the listener can set right.
-                    ui.allocate_ui_with_layout(
-                        vec2(ROLE_WIDTH, ROW_HEIGHT),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_min_size(vec2(ROLE_WIDTH, ROW_HEIGHT));
-                            ui.set_max_width(ROLE_WIDTH);
-                            let mut chosen = role;
-                            egui::ComboBox::from_id_salt(("role", index))
-                                .selected_text(lang.role(role))
-                                .width(ROLE_WIDTH - 22.0)
-                                .show_ui(ui, |ui| {
-                                    for candidate in Role::ALL {
-                                        ui.selectable_value(&mut chosen, candidate, lang.role(candidate));
-                                    }
-                                });
-                            if chosen != role {
-                                new_role = Some((index, chosen));
-                            }
-                        },
-                    );
-
-                    match measured.filter(|track| track.loudness.is_some()) {
-                        Some(track) => {
-                            fader(ui, lang, track.volume_db, tint, columns.fader);
-                            if let Some(asked) = pan(ui, lang, track.pan, source.pan.is_some(), tint) {
-                                new_pan = Some((index, asked));
-                            }
-                            let held = self.tones.iter().find(|(path, _, _)| *path == track.path);
-                            tones(ui, lang, held.map(|(_, tones, range)| (tones, *range)), tint);
-                            let layout = Layout::left_to_right(Align::Center);
-                            // The chips stay in their column: what does not fit is cut off, and each
-                            // still says what it is under the pointer.
-                            let (rect, _) = ui.allocate_exact_size(vec2(columns.filters, ROW_HEIGHT), Sense::hover());
-                            let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-                            cell.set_clip_rect(rect.shrink2(vec2(2.0, 0.0)).intersect(ui.clip_rect()));
-                            {
-                                let ui = &mut cell;
-                                ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-                                if track.bands.is_empty() && track.devices.is_empty() && track.timed.is_none() {
-                                    ui.label(dim("–"));
-                                }
-                                if let Some(said) = report::timing(lang, track).filter(|_| track.timed.is_some()) {
-                                    chip(ui, lang.pick("Recalée", "In time"), ACCENT, false).on_hover_text(said);
-                                }
-                                if let Some(said) = report::takes(lang, track) {
-                                    let text = format!("{} {}", track.takes.len(), lang.pick("prises", "takes"));
-                                    chip(ui, &text, ACCENT, false).on_hover_text(said);
-                                }
-                                if let Some(said) = report::breaths(lang, track) {
-                                    let text =
-                                        format!("{} {}", track.breaths.len(), lang.pick("respirations", "breaths"));
-                                    chip(ui, &text, ACCENT, false).on_hover_text(said);
-                                }
-                                for device in &track.devices {
-                                    chip(ui, device.name, GOOD, false)
-                                        .on_hover_text(plain(report::device(lang, device)));
-                                }
-                                for band in &track.bands {
-                                    match *band {
-                                        Band::HighPass { frequency } => {
-                                            chip(ui, &report::hertz(frequency), TEXT_DIM, true).on_hover_text(
-                                                lang.pick(
-                                                    "Coupe-bas, 12 dB par octave",
-                                                    "High-pass filter, 12 dB per octave",
-                                                ),
-                                            )
-                                        }
-                                        Band::Shelf {
-                                            frequency,
-                                            gain_db,
-                                            high,
-                                        } => chip(
-                                            ui,
-                                            &format!(
-                                                "{} dB {} {}",
-                                                lang.signed(gain_db),
-                                                if high { ">" } else { "<" },
-                                                report::hertz(frequency)
-                                            ),
-                                            ACCENT,
-                                            false,
-                                        )
-                                        .on_hover_text(if high {
-                                            lang.pick("Plateau dans l'aigu", "High shelf")
-                                        } else {
-                                            lang.pick("Plateau dans le grave", "Low shelf")
-                                        }),
-                                        Band::Bell { frequency, gain_db, q } => chip(
-                                            ui,
-                                            &format!("{} dB · {}", lang.signed(gain_db), report::hertz(frequency)),
-                                            WARN,
-                                            false,
-                                        )
-                                        .on_hover_text(format!(
-                                            "{} (Q {})",
-                                            lang.pick(
-                                                "Coupe en cloche pour faire de la place",
-                                                "Bell cut to make room"
-                                            ),
-                                            lang.plain(q)
-                                        )),
-                                    };
-                                }
-                            }
-                            ride(
-                                ui,
-                                lang,
-                                &track.ride,
-                                track.seconds,
-                                playhead.filter(|_| self.player.playing()),
-                                tint,
-                                columns.ride,
-                            );
-                        }
-                        None => {
-                            ui.allocate_exact_size(
-                                vec2(
-                                    columns.fader + PAN_WIDTH + TONES_WIDTH + columns.filters + columns.ride,
-                                    ROW_HEIGHT,
+                        // Name, and under it what the file is.
+                        let (cell, response) = ui.allocate_exact_size(vec2(columns.name, ROW_HEIGHT), Sense::hover());
+                        let silent = measured.is_some_and(|track| track.loudness.is_none());
+                        let painter = ui
+                            .painter()
+                            .with_clip_rect(Rect::from_min_max(cell.min, cell.max - vec2(8.0, 0.0)));
+                        painter.text(
+                            cell.left_center() - vec2(0.0, 9.0),
+                            Align2::LEFT_CENTER,
+                            &source.name,
+                            medium(15.0),
+                            if silent { TEXT_DIM } else { TEXT },
+                        );
+                        let detail = match measured {
+                            Some(track) => match track.loudness {
+                                Some(loudness) => format!(
+                                    "{} · {} LUFS",
+                                    if track.channels == 1 {
+                                        "mono"
+                                    } else {
+                                        lang.pick("stéréo", "stereo")
+                                    },
+                                    lang.plain(loudness)
                                 ),
-                                Sense::hover(),
+                                None => lang.pick("silence : hors du mix", "silent: left out").to_string(),
+                            },
+                            None => lang.pick("en cours de lecture…", "being read…").to_string(),
+                        };
+                        let mut notes: Vec<String> = Vec::new();
+                        if let Some(track) = measured {
+                            notes.push(format!(
+                                "{} · {} Hz · {} {} dBFS",
+                                clock(track.seconds),
+                                track.rate,
+                                lang.pick("crête", "peak"),
+                                lang.plain(track.peak_db)
+                            ));
+                            notes.extend(
+                                track
+                                    .remarks
+                                    .iter()
+                                    .map(|note| format!("• {}", report::remark(lang, track, note))),
                             );
                         }
-                    }
+                        let after_detail = painter.text(
+                            cell.left_center() + vec2(0.0, 10.0),
+                            Align2::LEFT_CENTER,
+                            detail,
+                            FontId::proportional(12.0),
+                            TEXT_DIM,
+                        );
+                        if measured.is_some_and(|track| !track.remarks.is_empty()) {
+                            painter.circle_filled(pos2(after_detail.right() + 9.0, after_detail.center().y), 3.5, WARN);
+                        }
+                        if !notes.is_empty() {
+                            response.on_hover_text(notes.join("\n"));
+                        }
 
-                    let (cell, response) = ui.allocate_exact_size(vec2(REMOVE_WIDTH, ROW_HEIGHT), Sense::click());
-                    if hovered {
-                        let ink = if response.hovered() { BAD } else { TEXT_DIM };
-                        let (c, r) = (cell.center(), 4.5);
-                        ui.painter()
-                            .line_segment([c - vec2(r, r), c + vec2(r, r)], Stroke::new(1.6_f32, ink));
-                        ui.painter()
-                            .line_segment([c - vec2(r, -r), c + vec2(r, -r)], Stroke::new(1.6_f32, ink));
-                    }
-                    if response
-                        .on_hover_text(lang.pick("Retirer cette piste du mix", "Take this track out of the mix"))
-                        .clicked()
-                    {
-                        removed = Some(index);
+                        // The role, which the listener can set right.
+                        ui.allocate_ui_with_layout(
+                            vec2(ROLE_WIDTH, ROW_HEIGHT),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_size(vec2(ROLE_WIDTH, ROW_HEIGHT));
+                                ui.set_max_width(ROLE_WIDTH);
+                                let mut chosen = role;
+                                egui::ComboBox::from_id_salt(("role", index))
+                                    .selected_text(lang.role(role))
+                                    .width(ROLE_WIDTH - 22.0)
+                                    .show_ui(ui, |ui| {
+                                        for candidate in Role::ALL {
+                                            ui.selectable_value(&mut chosen, candidate, lang.role(candidate));
+                                        }
+                                    });
+                                if chosen != role {
+                                    new_role = Some((index, chosen));
+                                }
+                            },
+                        );
+
+                        match audible {
+                            Some(track) => {
+                                fader(ui, lang, track.volume_db, tint, columns.fader);
+                                if let Some(asked) = pan(ui, lang, track.pan, source.pan.is_some(), tint) {
+                                    new_pan = Some((index, asked));
+                                }
+                            }
+                            None => {
+                                ui.allocate_exact_size(vec2(columns.fader + PAN_WIDTH, ROW_HEIGHT), Sense::hover());
+                            }
+                        }
+                        if !columns.stacked {
+                            done(ui);
+                        }
+
+                        let (cell, response) = ui.allocate_exact_size(vec2(REMOVE_WIDTH, ROW_HEIGHT), Sense::click());
+                        if hovered {
+                            let ink = if response.hovered() { BAD } else { TEXT_DIM };
+                            let (c, r) = (cell.center(), 4.5);
+                            ui.painter()
+                                .line_segment([c - vec2(r, r), c + vec2(r, r)], Stroke::new(1.6_f32, ink));
+                            ui.painter()
+                                .line_segment([c - vec2(r, -r), c + vec2(r, -r)], Stroke::new(1.6_f32, ink));
+                        }
+                        if response
+                            .on_hover_text(lang.pick("Retirer cette piste du mix", "Take this track out of the mix"))
+                            .clicked()
+                        {
+                            removed = Some(index);
+                        }
+                    });
+                    if columns.stacked {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.set_height(ROW_HEIGHT);
+                            ui.add_space(14.0);
+                            done(ui);
+                        });
                     }
                 });
             }
@@ -2281,13 +2492,42 @@ impl App {
         let lang = self.lang;
         let mut changed = false;
         let percent = |value: f64| format!("{:.0} %", value * 100.0);
+        // Each group folds under its title, to keep in sight only what is being worked on.
+        let number = std::cell::Cell::new(0);
         let group = |ui: &mut Ui, title: &str, content: &mut dyn FnMut(&mut Ui)| {
+            number.set(number.get() + 1);
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 7.0;
-                ui.label(caps(title));
-                ui.add_space(1.0);
-                content(ui);
+                let id = ui.make_persistent_id(("group", number.get()));
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::click());
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.clicked() {
+                    state.toggle(ui);
+                }
+                let ink = if response.hovered() { TEXT } else { TEXT_DIM };
+                ui.painter().text(
+                    rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    title.to_uppercase(),
+                    medium(10.5),
+                    ink,
+                );
+                // An arrowhead that turns: down when open, to the side when folded.
+                let turn = (1.0 - state.openness(ui.ctx())) * -std::f32::consts::FRAC_PI_2;
+                let centre = rect.right_center() - vec2(8.0, 0.0);
+                let around =
+                    |x: f32, y: f32| centre + vec2(x * turn.cos() - y * turn.sin(), x * turn.sin() + y * turn.cos());
+                ui.painter().add(Shape::line(
+                    vec![around(-4.0, -2.0), around(0.0, 2.0), around(4.0, -2.0)],
+                    Stroke::new(1.6_f32, ink),
+                ));
+                state.show_body_unindented(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 7.0;
+                    ui.add_space(1.0);
+                    content(ui);
+                });
             });
             ui.add_space(2.0);
         };
@@ -2811,44 +3051,58 @@ impl App {
             None,
         ));
         let gap = 8.0;
-        let width = ((ui.available_width() - gap * (figures.len() - 1) as f32) / figures.len() as f32).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for (name, hint, was, is, better) in figures {
-                let (rect, response) = ui.allocate_exact_size(vec2(width, 78.0), Sense::hover());
-                let painter = ui.painter().with_clip_rect(rect);
-                painter.rect_filled(rect, 10.0, CARD);
-                painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
-                let ink = match better {
-                    Some(true) => GOOD,
-                    Some(false) => WARN,
-                    None => TEXT,
-                };
-                // A mark on the side says at a glance whether the figure got better.
-                if better.is_some() {
-                    let mark =
-                        Rect::from_min_max(rect.left_top() + vec2(0.0, 14.0), rect.left_bottom() + vec2(3.0, -14.0));
-                    painter.rect_filled(mark, 1.5, ink);
+        // On two lines when one would squeeze the names out of their cards.
+        let fits = (ui.available_width() - gap * (figures.len() - 1) as f32) / figures.len() as f32 >= 138.0;
+        let each = if fits { figures.len() } else { figures.len().div_ceil(2) };
+        let width = ((ui.available_width() - gap * (each - 1) as f32) / each as f32).floor();
+        for line in figures.chunks(each) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (name, hint, was, is, better) in line {
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(width, if fits { 78.0 } else { 58.0 }), Sense::hover());
+                    let painter = ui.painter().with_clip_rect(rect);
+                    painter.rect_filled(rect, 10.0, CARD);
+                    painter.rect_stroke(rect, 10.0, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+                    let ink = match *better {
+                        Some(true) => GOOD,
+                        Some(false) => WARN,
+                        None => TEXT,
+                    };
+                    // A mark on the side says at a glance whether the figure got better.
+                    if better.is_some() {
+                        let mark = Rect::from_min_max(
+                            rect.left_top() + vec2(0.0, 14.0),
+                            rect.left_bottom() + vec2(3.0, -14.0),
+                        );
+                        painter.rect_filled(mark, 1.5, ink);
+                    }
+                    let galley = painter.layout_no_wrap(name.to_uppercase(), medium(10.5), TEXT_DIM);
+                    painter.galley(rect.left_top() + vec2(14.0, 11.0), galley, TEXT_DIM);
+                    let after = painter.text(
+                        rect.left_top() + vec2(14.0, if fits { 52.0 } else { 49.0 }),
+                        Align2::LEFT_BOTTOM,
+                        is,
+                        medium(if fits { 22.0 } else { 19.0 }),
+                        ink,
+                    );
+                    // Under the figure, or beside it when the cards are kept low.
+                    let (at, anchor) = if fits {
+                        (pos2(after.left(), rect.bottom() - 9.0), Align2::LEFT_BOTTOM)
+                    } else {
+                        (pos2(rect.right() - 12.0, rect.bottom() - 12.0), Align2::RIGHT_BOTTOM)
+                    };
+                    painter.text(
+                        at,
+                        anchor,
+                        format!("{} {was}", lang.pick("avant", "before")),
+                        FontId::proportional(12.0),
+                        TEXT_DIM,
+                    );
+                    response.on_hover_text(*hint);
                 }
-                let galley = painter.layout_no_wrap(name.to_uppercase(), medium(10.5), TEXT_DIM);
-                painter.galley(rect.left_top() + vec2(14.0, 11.0), galley, TEXT_DIM);
-                let after = painter.text(
-                    rect.left_top() + vec2(14.0, 52.0),
-                    Align2::LEFT_BOTTOM,
-                    is,
-                    medium(22.0),
-                    ink,
-                );
-                painter.text(
-                    pos2(after.left(), rect.bottom() - 9.0),
-                    Align2::LEFT_BOTTOM,
-                    format!("{} {was}", lang.pick("avant", "before")),
-                    FontId::proportional(12.0),
-                    TEXT_DIM,
-                );
-                response.on_hover_text(hint);
-            }
-        });
+            });
+        }
         ui.add_space(2.0);
     }
 
@@ -3029,8 +3283,6 @@ impl App {
             if let Some(error) = &self.player.error {
                 ui.label(dim(format!("{} ({error})", self.t("Pas de sortie audio", "No audio output"))).color(WARN));
             }
-            self.heard(ui);
-
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ready = self.fresh() && self.writing.is_none();
                 let write = primary(self.t("Écrire le projet", "Write the project")).min_size(vec2(190.0, 40.0));
@@ -3063,6 +3315,7 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
+            self.heard(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 match &self.written {
@@ -3088,7 +3341,14 @@ impl App {
                     }
                     None => {
                         if let Some(folder) = self.out_folder() {
-                            ui.label(dim(format!("{} {}", self.t("Dossier :", "Folder:"), folder.display())));
+                            ui.add(
+                                egui::Label::new(dim(format!(
+                                    "{} {}",
+                                    self.t("Dossier :", "Folder:"),
+                                    folder.display()
+                                )))
+                                .truncate(),
+                            );
                         }
                     }
                 }
@@ -3166,7 +3426,7 @@ impl eframe::App for App {
                     bottom: 0,
                 }))
                 .show_separator_line(false)
-                .show(ctx, |ui| {
+                .show_animated(ctx, self.settings_shown, |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.set_width(ui.available_width() - 10.0);
                         self.decisions(ui);
@@ -3214,12 +3474,29 @@ impl eframe::App for App {
                     if let Some(mix) = &mix {
                         self.measures(ui, mix);
                     }
-                    self.notices(ui, mix.as_deref());
-                    if let Some(mix) = &mix {
-                        self.against(ui, mix);
+                    let remarks = self.remarks(mix.as_deref());
+                    self.views(ui, &remarks);
+                    match self.view {
+                        View::Tracks => self.tracks(ui),
+                        View::Remarks => {
+                            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                self.notices(ui, &remarks);
+                            });
+                        }
+                        View::Reference => {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| match &mix {
+                                    Some(mix) => self.against(ui, mix),
+                                    None => {
+                                        ui.label(dim(
+                                            self.t("Le mix est en cours de calcul…", "The mix is being worked out…")
+                                        ));
+                                    }
+                                });
+                        }
                     }
-                    ui.add_space(4.0);
-                    self.tracks(ui);
                 }
                 if self.working.is_some() {
                     let corner = ui.max_rect().right_top() + vec2(-150.0, -2.0);

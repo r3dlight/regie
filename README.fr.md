@@ -188,8 +188,8 @@ Au-delà des coupes qui dégagent la voix et la grosse caisse :
 `regie-gui` fait le même travail dans une fenêtre. Déposez-y le dossier des pistes (ou ouvrez-le
 par le bouton) : chaque piste montre son rôle, que vous corrigez dans une liste, son fader, son
 panoramique, ses plugins et ses filtres, et le suivi de son fader au fil du morceau. Les réglages
-tiennent en deux rangées en haut, et chaque changement refait le mix. En bas, **écoutez le mix
-avant et après** au même volume (Espace lance, Tab bascule, un clic sur la vue du morceau ou ← → y déplace la lecture, Début revient au départ ; un témoin dit si ce que vous entendez suit déjà les réglages affichés), donnez le tempo, et écrivez le
+sont à gauche, en groupes qui se replient d'un clic sur leur titre (le panneau entier se masque aussi), et chaque changement refait le mix. Sous les chiffres du mix, trois onglets : **Pistes**, **Remarques** (ce qu'il faut savoir ou vérifier, avec leur nombre) et **Référence**. Quand la fenêtre est étroite, chaque piste passe sur deux lignes au lieu d'être coupée ; `REGIE_ZOOM=1.25 regie-gui` agrandit le tout. En bas, **écoutez le mix
+avant et après** au même volume (Espace lance, Tab bascule, un clic sur la vue du morceau ou ← → y déplace la lecture, Début revient au départ ; un témoin dit si ce que vous entendez suit déjà les réglages affichés), et écrivez le
 projet. La fenêtre est en français ou en anglais, et « Morceau d'essai » charge le morceau
 synthétique pour l'essayer.
 
@@ -343,7 +343,7 @@ Le niveau d'ensemble ne compte pas. Seules ces mesures sont gardées, dans
 `~/.local/share/regie/references` ; le son ne l'est jamais. Une référence mesurée une fois sert
 pour tous les projets.
 
-Deux façons de la mesurer, dans la fenêtre (carte « Référence ») comme en ligne de commande :
+Deux façons de la mesurer, dans la fenêtre (onglet « Référence ») comme en ligne de commande :
 
 - **un fichier** que vous possédez (`--reference titre.flac`) ;
 - **l'écoute de ce qui joue** (`--listen "Nom du titre"`, bouton « Écouter ce qui joue ») : lancez

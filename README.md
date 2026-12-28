@@ -175,9 +175,9 @@ Beyond the cuts that make room for the vocal and the kick drum:
 
 `regie-gui` does the same work in a window. Drop the folder of the stems on it (or open it from
 the button): each track shows its role, which you can set right from a list, its fader, its pan,
-its plugins and filters, and the moves of its fader along the song. The settings are in two rows
-at the top, and every change works the mix out again. At the bottom, **play the mix before and
-after** at the same loudness (Space plays, Tab switches, a click on the view of the song or ← → moves the playback, Home goes back to the start; a sign says whether what you hear already follows the settings shown), give the tempo, and write the project.
+its plugins and filters, and the moves of its fader along the song. The settings are on the left,
+in groups that fold at a click on their title (the whole panel hides too), and every change works the mix out again. Under the figures of the mix, three tabs: **Tracks**, **Remarks** (what to know or to check, with their count) and **Reference**. In a narrow window each track takes two lines instead of being cut off; `REGIE_ZOOM=1.25 regie-gui` makes everything larger. At the bottom, **play the mix before and
+after** at the same loudness (Space plays, Tab switches, a click on the view of the song or ← → moves the playback, Home goes back to the start; a sign says whether what you hear already follows the settings shown), and write the project.
 The window is in French or in English, and "Trial song" loads the synthetic song to try it on.
 
 ## Vocals in time
@@ -322,7 +322,7 @@ high the peaks stand. The overall level does not count. Only these figures are k
 `~/.local/share/regie/references`; the sound never is. A reference measured once serves every
 project.
 
-Two ways to measure it, in the window (the "Reference" card) as on the command line:
+Two ways to measure it, in the window (the "Reference" tab) as on the command line:
 
 - **a file** you own (`--reference song.flac`);
 - **listening to what plays** (`--listen "Name of the song"`, the "Listen to what plays" button):
