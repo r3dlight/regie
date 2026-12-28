@@ -53,6 +53,9 @@ pub struct Options {
     /// How far the instruments are brought back to the grid where they drift from it along the
     /// song, by a slight stretch: 0 for not at all, 1 for all the way. The voices go with them.
     pub tight: f64,
+    /// How far the fader of a voice comes down on its breaths, in decibels: 0 leaves them to
+    /// the plugin that cleans the voice. The breaths stay, lower: needs the plugins to find them.
+    pub breaths: f64,
     /// Whether the tracks go through the plugins they need, which are then written on them.
     pub plugins: bool,
     /// What is wanted of the voices, how much of it, and how far they are tuned to their scale
@@ -78,6 +81,7 @@ impl Default for Options {
             peak_db: -6.0,
             bpm: 120.0,
             align: 0.0,
+            breaths: 6.0,
             per_beat: 4,
             tight: 0.0,
             plugins: false,
@@ -328,6 +332,8 @@ pub struct Track {
     /// How the instrument was brought back to the grid, if it was: the project then plays the
     /// sound as this map gives it, see [`stretch::render`].
     pub timed: Option<Map>,
+    /// Where the voice breathes, from and to in seconds: the fader comes down there.
+    pub breaths: Vec<(f64, f64)>,
     /// The plugins of the track, set, in the order the sound goes through them; the equaliser
     /// comes after.
     pub devices: Vec<Device>,
@@ -612,6 +618,7 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         remarks,
         aligned: None,
         timed: None,
+        breaths: Vec::new(),
         devices: Vec::new(),
         treated: None,
         starts,
@@ -1334,6 +1341,47 @@ fn figures(tracks: &[Track], mix: &[Vec<f32>], rate: u32, lead: Option<(f64, f64
     }
 }
 
+/// A ride at a time: its points joined by straight lines, in decibels.
+fn ride_at(points: &[(f64, f64)], time: f64) -> f64 {
+    let next = points.partition_point(|point| point.0 < time);
+    match (next.checked_sub(1).map(|before| points[before]), points.get(next)) {
+        (Some((from, a)), Some(&(to, b))) if to > from => a + (b - a) * (time - from) / (to - from),
+        (_, Some(&(_, b))) => b,
+        (Some((_, a)), None) => a,
+        (None, None) => 0.0,
+    }
+}
+
+/// The fader takes this long to come down on a breath and to come back, inside the breath:
+/// what is sung before and after it is not touched.
+const BREATH_RAMP: f64 = 0.03;
+
+/// A ride that also comes down by `depth` decibels on each of the breaths, and follows the
+/// ride it was elsewhere: the breath is still heard, lower, and the move can be seen and
+/// changed in the project.
+fn dipped(points: &[(f64, f64)], breaths: &[(f64, f64)], depth: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(points.len() + 4 * breaths.len());
+    let mut rest = points.iter().copied().peekable();
+    for &(from, to) in breaths {
+        let ramp = BREATH_RAMP.min((to - from) / 3.0);
+        while let Some(point) = rest.next_if(|point| point.0 < from) {
+            out.push(point);
+        }
+        out.push((from, ride_at(points, from)));
+        out.push((from + ramp, ride_at(points, from + ramp) - depth));
+        // The moves of the ride inside a breath go down with it.
+        while let Some(point) = rest.next_if(|point| point.0 <= to) {
+            if point.0 > from + ramp && point.0 < to - ramp {
+                out.push((point.0, point.1 - depth));
+            }
+        }
+        out.push((to - ramp, ride_at(points, to - ramp) - depth));
+        out.push((to, ride_at(points, to)));
+    }
+    out.extend(rest);
+    out
+}
+
 /// The points of a ride read every tenth of a second.
 #[cfg(test)]
 fn sampled(points: &[(f64, f64)], length: usize) -> Vec<f64> {
@@ -1387,12 +1435,20 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
     let mut tone = Vec::new();
     if options.plugins {
         let treatment = if voice {
-            chain::voice(&mut audio, options.voice, options.amount, options.tune, options.key)
+            chain::voice(
+                &mut audio,
+                options.voice,
+                options.amount,
+                options.tune,
+                options.key,
+                options.breaths > 0.0,
+            )
         } else {
             chain::instrument(&mut audio, track.role)
         };
         changed |= !treatment.devices.is_empty() || !treatment.tone.is_empty();
         track.devices = treatment.devices;
+        track.breaths = treatment.breaths;
         tone = treatment.tone;
     }
     if !changed {
@@ -1550,6 +1606,9 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     for (track, curve) in tracks.iter_mut().zip(&curves) {
         if track.sounds() {
             track.ride = as_points(curve);
+            if options.breaths > 0.0 && !track.breaths.is_empty() {
+                track.ride = dipped(&track.ride, &track.breaths, half(options.breaths));
+            }
         }
     }
 
@@ -1970,6 +2029,34 @@ mod tests {
         assert_eq!(corner(&holding(400.0), Role::Bass), None);
         assert_eq!(corner(&holding(400.0), Role::Kick), None);
         assert_eq!(corner(&holding(20.0), Role::Lead), Some(80.0));
+    }
+
+    #[test]
+    fn the_fader_comes_down_on_a_breath_and_only_there() {
+        let points = vec![(0.0, 1.0), (10.0, 1.0)];
+        let out = dipped(&points, &[(4.0, 4.5)], 6.0);
+        assert!(out.windows(2).all(|pair| pair[0].0 <= pair[1].0), "{out:?}");
+        for (time, wanted) in [
+            (0.0, 1.0),
+            (3.99, 1.0),
+            (4.0, 1.0),
+            (4.03, -5.0),
+            (4.25, -5.0),
+            (4.47, -5.0),
+            (4.5, 1.0),
+            (9.0, 1.0),
+        ] {
+            assert!(
+                (ride_at(&out, time) - wanted).abs() < 1e-6,
+                "{time}: {}",
+                ride_at(&out, time)
+            );
+        }
+        // With no ride at all, the breath is still taken.
+        let alone = dipped(&[], &[(1.0, 1.4)], 4.0);
+        assert!(
+            (ride_at(&alone, 1.2) + 4.0).abs() < 1e-9 && ride_at(&alone, 2.0) == 0.0 && ride_at(&alone, 0.5) == 0.0
+        );
     }
 
     #[test]

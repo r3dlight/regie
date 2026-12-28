@@ -262,6 +262,8 @@ pub struct Treatment {
     pub devices: Vec<Device>,
     /// Bands for the equaliser, which comes after them.
     pub tone: Vec<Band>,
+    /// Where the voice breathes, from and to in seconds, when the fader is to take the breaths.
+    pub breaths: Vec<(f64, f64)>,
 }
 
 /// Whether the plugins are built in.
@@ -290,25 +292,38 @@ pub fn range_db(audio: &Audio) -> f64 {
 
 /// Treats a voice: tuned by Tessiture (`tune` of the way to the scale, 0 for not at all; `key`
 /// is the root of its major scale, or `None` to read the scale from what is sung), cleaned by
-/// Épure, held by Relief, then coloured, as the style says.
+/// Épure, held by Relief, then coloured, as the style says. With `breaths`, Épure leaves the
+/// breaths alone and says where they are, for the fader to come down on them.
 #[cfg(feature = "plugins")]
-pub fn voice(audio: &mut Audio, style: Style, amount: f64, tune: f64, key: Option<u8>) -> Treatment {
-    let recipe = Recipe::of(style).at(amount);
+pub fn voice(audio: &mut Audio, style: Style, amount: f64, tune: f64, key: Option<u8>, breaths: bool) -> Treatment {
+    let mut recipe = Recipe::of(style).at(amount);
+    if breaths {
+        recipe.breath_db = 0.0;
+    }
     let mut devices = Vec::new();
     if tune > 0.0 {
         devices.extend(real::tune(audio, tune.min(1.0), key));
     }
-    devices.extend(real::clean(audio, &recipe));
+    let (cleaner, found) = real::clean(audio, &recipe, breaths);
+    devices.extend(cleaner);
     devices.extend(real::compress(audio, &recipe.squeeze));
     Treatment {
         devices,
         tone: recipe.tone,
+        breaths: found,
     }
 }
 
 /// Without the plugins, a voice is left as it is.
 #[cfg(not(feature = "plugins"))]
-pub fn voice(_audio: &mut Audio, _style: Style, _amount: f64, _tune: f64, _key: Option<u8>) -> Treatment {
+pub fn voice(
+    _audio: &mut Audio,
+    _style: Style,
+    _amount: f64,
+    _tune: f64,
+    _key: Option<u8>,
+    _breaths: bool,
+) -> Treatment {
     Treatment::default()
 }
 
@@ -324,6 +339,7 @@ pub fn instrument(audio: &mut Audio, role: Role) -> Treatment {
     Treatment {
         devices,
         tone: Vec::new(),
+        breaths: Vec::new(),
     }
 }
 
@@ -338,7 +354,7 @@ mod real {
     use super::{Device, Reading, Recipe, Squeeze, Summary};
     use crate::loudness::{self, Measure};
     use crate::wav::Audio;
-    use epure::clean::{Cleaner, Settings as Cleaning};
+    use epure::clean::{kind, Cleaner, Settings as Cleaning};
     use relief::compress::{Compressor, Settings as Compression, Style as Law};
     use serde_json::{json, Map, Value};
     use tessiture::analysis::{analyze_channels, Analysis};
@@ -534,7 +550,28 @@ mod real {
         })
     }
 
-    pub fn clean(audio: &mut Audio, recipe: &Recipe) -> Option<Device> {
+    /// Breaths that a gap shorter than this parts are one, and one shorter than that is left
+    /// alone: a fader does not come down for a tenth of a second.
+    const BREATH_GAP: f64 = 0.08;
+    const BREATH_LEAST: f64 = 0.12;
+
+    /// Where Épure heard breaths, from its columns: one every `step` seconds, `late` seconds
+    /// behind the sound.
+    fn breaths(marks: &[bool], step: f64, late: f64) -> Vec<(f64, f64)> {
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        for (index, _) in marks.iter().enumerate().filter(|(_, mark)| **mark) {
+            let from = (index as f64 * step - late).max(0.0);
+            match spans.last_mut() {
+                Some(last) if from - last.1 <= BREATH_GAP => last.1 = from + step,
+                _ => spans.push((from, from + step)),
+            }
+        }
+        spans.retain(|(from, to)| to - from >= BREATH_LEAST);
+        spans
+    }
+
+    /// Cleans the voice, and with `find` says where it breathes.
+    pub fn clean(audio: &mut Audio, recipe: &Recipe, find: bool) -> (Option<Device>, Vec<(f64, f64)>) {
         let settings = Cleaning {
             low_cut_hz: 0.0,
             noise_db: recipe.noise_db,
@@ -547,14 +584,28 @@ mod real {
             bypass: false,
             centre: true,
         };
-        if settings.noise_db + settings.breath_db + settings.sibilance_db + settings.pop_db == 0.0 {
-            return None;
+        let idle = settings.noise_db + settings.breath_db + settings.sibilance_db + settings.pop_db == 0.0;
+        if idle && !find {
+            return (None, Vec::new());
         }
         let mut cleaner = Cleaner::new(audio.rate as f64, audio.channels.len());
         let latency = cleaner.latency();
-        run(&mut audio.channels, latency, |block| {
-            cleaner.process(&settings, block, |_| {})
+        let mut marks = Vec::new();
+        // With nothing to clean, the voice is only listened to.
+        let mut heard = idle.then(|| audio.channels.clone());
+        let frames = audio.frames() + latency;
+        run(heard.as_mut().unwrap_or(&mut audio.channels), latency, |block| {
+            cleaner.process(&settings, block, |column| marks.push(column.kinds & kind::BREATH != 0))
         });
+        let found = if find && !marks.is_empty() {
+            let rate = audio.rate as f64;
+            breaths(&marks, frames as f64 / rate / marks.len() as f64, latency as f64 / rate)
+        } else {
+            Vec::new()
+        };
+        if idle {
+            return (None, found);
+        }
         let amount = |name: &str, value: f64| {
             [
                 (format!("{name}_on"), switch(value > 0.0)),
@@ -578,7 +629,7 @@ mod real {
             ("bypass", switch(false)),
             ("centre", switch(true)),
         ]));
-        Some(Device {
+        let device = Device {
             id: "org.r3dlight.epure",
             name: "Epure",
             preset: preset("org.r3dlight.epure", values, Map::new(), false),
@@ -587,7 +638,8 @@ mod real {
                 breath_db: settings.breath_db,
                 sibilance_db: settings.sibilance_db,
             },
-        })
+        };
+        (Some(device), found)
     }
 
     /// The loudest minute of a sound, in stretches of ten seconds: enough to set a threshold on.
@@ -796,7 +848,7 @@ mod real {
         fn the_cleaner_takes_the_hiss_down_between_the_notes_and_stays_in_step() {
             let mut audio = phrases(8.0);
             let dry = audio.channels[0].clone();
-            let device = clean(&mut audio, &Recipe::of(Style::Modern)).unwrap();
+            let device = clean(&mut audio, &Recipe::of(Style::Modern), false).0.unwrap();
             assert_eq!(audio.channels[0].len(), dry.len());
             // In step: a loud note comes out where it went in, sample for sample or nearly.
             let note = 2_000..12_000;

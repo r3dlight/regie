@@ -1656,6 +1656,11 @@ impl App {
                                 if let Some(said) = report::timing(lang, track).filter(|_| track.timed.is_some()) {
                                     chip(ui, lang.pick("Recalée", "In time"), ACCENT, false).on_hover_text(said);
                                 }
+                                if let Some(said) = report::breaths(lang, track) {
+                                    let text =
+                                        format!("{} {}", track.breaths.len(), lang.pick("respirations", "breaths"));
+                                    chip(ui, &text, ACCENT, false).on_hover_text(said);
+                                }
                                 for device in &track.devices {
                                     chip(ui, device.name, GOOD, false)
                                         .on_hover_text(plain(report::device(lang, device)));
@@ -1935,6 +1940,29 @@ impl App {
                     percent,
                 );
             }
+        });
+
+        group(ui, lang.pick("Respirations", "Breaths"), &mut |ui| {
+            changed |= slide(
+                ui,
+                lang,
+                lang.pick("Baisse au fader", "Fader down by"),
+                &Help::new(
+                    lang,
+                    (
+                        "Ce dont le fader de la voix descend sur chaque respiration, par des points d'automation du volume. La respiration reste dans la prise, moins forte. À 0, elles sont laissées au plugin Épure.",
+                        "How far the fader of the voice comes down on each breath, by points of volume automation. The breath stays in the take, lower. At 0, they are left to the Épure plugin.",
+                    ),
+                    (
+                        "Une voix compressée fait remonter ses respirations. Les baisser de 4 à 8 dB les garde humaines sans qu'elles distraient ; les points se voient et se corrigent un par un dans Bitwig. Il faut les plugins activés pour les trouver.",
+                        "A compressed voice brings its breaths up. Taking them down by 4 to 8 dB keeps them human without distracting; the points can be seen and changed one by one in Bitwig. The plugins must be on to find them.",
+                    ),
+                ),
+                &mut self.options.breaths,
+                (0.0, 12.0),
+                0.5,
+                |value| format!("−{} dB", lang.plain(value)),
+            );
         });
 
         group(ui, lang.pick("Calage au tempo", "Timing"), &mut |ui| {

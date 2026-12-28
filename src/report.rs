@@ -497,6 +497,18 @@ pub fn device(lang: Lang, device: &Device) -> String {
             noise_db,
             breath_db,
             sibilance_db,
+        } if *breath_db == 0.0 => format!(
+            "Épure : {} −{}, {} −{} dB, {}",
+            lang.pick("bruit", "noise"),
+            lang.plain(*noise_db),
+            lang.pick("sifflantes", "sibilants"),
+            lang.plain(*sibilance_db),
+            lang.pick("respirations laissées telles quelles", "breaths left as they are")
+        ),
+        Summary::Cleaned {
+            noise_db,
+            breath_db,
+            sibilance_db,
         } => format!(
             "Épure : {} −{}, {} −{}, {} −{} dB",
             lang.pick("bruit", "noise"),
@@ -529,6 +541,30 @@ pub fn device(lang: Lang, device: &Device) -> String {
             lang.signed(*makeup_db)
         ),
     }
+}
+
+/// The breaths the fader comes down on, in a line; nothing if there is none.
+pub fn breaths(lang: Lang, track: &Track) -> Option<String> {
+    let first = track.breaths.first()?;
+    let lowest = track.ride.iter().map(|point| point.1).fold(0.0, f64::min);
+    // Without a dip in the ride, the breaths were found and left alone.
+    (lowest < 0.0).then(|| {
+        format!(
+            "{} {} {} {}",
+            lang.pick("Respirations :", "Breaths:"),
+            track.breaths.len(),
+            lang.pick(
+                "baissées au fader, gardées dans la prise ; la première à",
+                "brought down on the fader, kept in the take; the first at"
+            ),
+            clock(first.0)
+        )
+    })
+}
+
+/// Minutes, seconds and tenths.
+fn clock(seconds: f64) -> String {
+    format!("{}:{:04.1}", (seconds / 60.0) as u32, seconds % 60.0)
 }
 
 /// How a track was put in time, in a line; nothing if it was not looked at.
@@ -576,6 +612,7 @@ pub fn timing(lang: Lang, track: &Track) -> Option<String> {
 /// Everything done to a track before the faders: its timing, then its plugins in order.
 pub fn treatment(lang: Lang, track: &Track) -> Vec<String> {
     let mut lines: Vec<String> = timing(lang, track).into_iter().collect();
+    lines.extend(breaths(lang, track));
     lines.extend(track.devices.iter().map(|plugin| device(lang, plugin)));
     lines
 }

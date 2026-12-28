@@ -68,6 +68,7 @@ regie --demo /tmp/essai && regie /tmp/essai
 | `-o`, `--out <dossier>` | Où écrire. Par défaut : `regie` dans le dossier des pistes. |
 | `--bpm <tempo>` | Tempo du morceau, 120 par défaut. Le son n'est pas étiré ; le tempo place l'automation, donc ne le changez pas ensuite dans l'hôte. Donné, les voix sont calées. |
 | `--align <%>` | Part du chemin que les voix font vers la grille, 50 par défaut ; 0 pour aucun. |
+| `--breaths <dB>` | Ce dont le fader d'une voix descend sur chacune de ses respirations, par des points d'automation : elles restent dans la prise, moins fortes. 6 par défaut ; 0 pour les laisser à Épure. Il faut les plugins pour les trouver. |
 | `--tight <%>` | Part du chemin que les instruments qui s'écartent du clic font vers lui, par un léger étirement, 100 par défaut ; 0 pour aucun. |
 | `--grid 8\|16` | Grille du calage : croches ou doubles croches (par défaut). |
 | `--voice <style>` | Traitement des voix : `naturel` (par défaut), `moderne`, `vintage`, `intime`, `parle`. |

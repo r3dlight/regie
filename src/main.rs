@@ -26,6 +26,8 @@ Options
       --bpm <tempo>       tempo du morceau (120 par défaut) ; ne le changez pas ensuite dans l'hôte.
                           Donné, les voix sont calées sur la grille de ce tempo
       --align <%>         part du chemin que les voix font vers la grille (50 par défaut, 0 : aucun)
+      --breaths <dB>      ce dont le fader d'une voix descend sur ses respirations, qui restent
+                          dans la prise (6 par défaut, 0 pour les laisser à Épure)
       --tight <%>         part du chemin que les instruments qui s'écartent du clic font vers lui,
                           par un léger étirement (100 par défaut, 0 : aucun)
       --grid 8|16         grille du calage : croches ou doubles croches (16 par défaut)
@@ -73,6 +75,8 @@ Options
       --bpm <tempo>       tempo of the song (120 by default); do not change it in the host later.
                           When given, the vocals are put on the grid of that tempo
       --align <%>         share of the way the vocals go to the grid (50 by default, 0 for none)
+      --breaths <dB>      how far the fader of a voice comes down on its breaths, which stay in
+                          the take (6 by default, 0 to leave them to Épure)
       --tight <%>         share of the way the instruments that drift from the click go back to
                           it, by a slight stretch (100 by default, 0 for none)
       --grid 8|16         grid they are put on: eighth or sixteenth notes (16 by default)
@@ -188,6 +192,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 if !(-40.0..=0.0).contains(&parsed.options.peak_db) {
                     return Err(lang
                         .pick("--peak : entre −40 et 0 dBFS", "--peak: between −40 and 0 dBFS")
+                        .to_string());
+                }
+            }
+            "--breaths" => {
+                parsed.options.breaths = number(arg, value(arg)?)?;
+                if !(0.0..=24.0).contains(&parsed.options.breaths) {
+                    return Err(lang
+                        .pick("--breaths : entre 0 et 24 dB", "--breaths: between 0 and 24 dB")
                         .to_string());
                 }
             }

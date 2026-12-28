@@ -64,6 +64,7 @@ regie --demo /tmp/trial && regie /tmp/trial
 | `-o`, `--out <folder>` | Where to write. Default: `regie` inside the folder of the stems. |
 | `--bpm <tempo>` | Tempo of the song, 120 by default. The sound is not stretched; the tempo places the automation, so do not change it in the host afterwards. When it is given, the vocals are put in time. |
 | `--align <%>` | Share of the way the vocals go to the grid, 50 by default; 0 for none. |
+| `--breaths <dB>` | How far the fader of a voice comes down on each of its breaths, by automation points: they stay in the take, lower. 6 by default; 0 to leave them to Épure. The plugins are needed to find them. |
 | `--tight <%>` | Share of the way the instruments that drift from the click go back to it, by a slight stretch, 100 by default; 0 for none. |
 | `--grid 8\|16` | Grid for the timing: eighth or sixteenth notes (the default). |
 | `--voice <style>` | Treatment of the vocals: `natural` (default), `modern`, `vintage`, `intimate`, `spoken`. |
