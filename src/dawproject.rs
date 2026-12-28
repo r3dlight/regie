@@ -266,15 +266,6 @@ pub fn devices_xml(x: &mut String, track: &Track, presets: &[String], ids: &mut 
 pub fn lane_xml(x: &mut String, track: &Track, file: &str, external: bool, volume: &str, bpm: f64, ids: &mut Ids) {
     let beats = |seconds: f64| seconds * bpm / 60.0;
     let _ = writeln!(x, r#"        <Clips id="{}">"#, ids.next());
-    // A clip on the arrangement that holds a clip of sound, as Bitwig Studio writes its own:
-    // the outer one is the box on the timeline, the inner one what plays in it.
-    let _ = writeln!(
-        x,
-        r#"          <Clip time="0.0" duration="{:.9}" contentTimeUnit="beats" playStart="0.0" name="{}">"#,
-        beats(track.seconds),
-        escape(&track.name)
-    );
-    let _ = writeln!(x, r#"            <Clips id="{}">"#, ids.next());
     let whole = [Piece {
         at: 0.0,
         from: 0.0,
@@ -282,21 +273,39 @@ pub fn lane_xml(x: &mut String, track: &Track, file: &str, external: bool, volum
         fade_in: 0.0,
         fade_out: 0.0,
     }];
-    // Each piece is an event of sound in the clip: where it plays, where it starts in the
-    // file, and its fades, all in beats as the clip counts.
+    // Each piece is a clip of its own on the arrangement, so that the cuts are seen and can be
+    // moved by hand. As Bitwig Studio writes a clip it has cut: the outer clip is the box on the
+    // timeline, with where it starts in what it holds and its fades; the inner one is the whole
+    // file, played as it is. All in beats, as the clip counts.
+    let mut free = 0.0f64;
     for piece in if track.pieces.is_empty() {
         &whole[..]
     } else {
         &track.pieces[..]
     } {
+        // Two clips cannot share a stretch of the timeline: a piece slid onto the one before
+        // starts where that one ends.
+        let late = (free - piece.at).max(0.0);
+        let (at, from, length) = (piece.at + late, piece.from + late, piece.length - late);
+        if length <= 0.0 {
+            continue;
+        }
+        free = at + length;
         let _ = writeln!(
             x,
-            r#"              <Clip time="{:.9}" duration="{:.9}" contentTimeUnit="beats" playStart="{:.9}" fadeTimeUnit="beats" fadeInTime="{:.9}" fadeOutTime="{:.9}">"#,
-            beats(piece.at),
-            beats(piece.length),
-            beats(piece.from),
-            beats(piece.fade_in),
-            beats(piece.fade_out)
+            r#"          <Clip time="{:.9}" duration="{:.9}" contentTimeUnit="beats" playStart="{:.9}" fadeTimeUnit="beats" fadeInTime="{:.9}" fadeOutTime="{:.9}" name="{}">"#,
+            beats(at),
+            beats(length),
+            beats(from),
+            beats(piece.fade_in.min(length / 2.0)),
+            beats(piece.fade_out.min(length / 2.0)),
+            escape(&track.name)
+        );
+        let _ = writeln!(x, r#"            <Clips id="{}">"#, ids.next());
+        let _ = writeln!(
+            x,
+            r#"              <Clip time="0.000000000" duration="{:.9}" contentTimeUnit="beats" playStart="0.000000000">"#,
+            beats(track.seconds)
         );
         // "raw": played as it is, neither stretched nor tuned to the tempo.
         let _ = writeln!(
@@ -311,9 +320,9 @@ pub fn lane_xml(x: &mut String, track: &Track, file: &str, external: bool, volum
         let _ = writeln!(x, r#"                  <File path="{}"{external}/>"#, escape(file));
         let _ = writeln!(x, "                </Audio>");
         let _ = writeln!(x, "              </Clip>");
+        let _ = writeln!(x, "            </Clips>");
+        let _ = writeln!(x, "          </Clip>");
     }
-    let _ = writeln!(x, "            </Clips>");
-    let _ = writeln!(x, "          </Clip>");
     let _ = writeln!(x, "        </Clips>");
     if !track.ride.is_empty() {
         let _ = writeln!(
@@ -594,11 +603,13 @@ mod tests {
         }];
         let xml = project_xml(&[track("Basse"), cut], 120.0, false);
         // At 120, a second is two beats: the second piece plays 60 ms late, from where it was cut.
-        assert!(xml.contains(r#"<Clip time="2.060000000" duration="58.000000000" contentTimeUnit="beats" playStart="2.000000000" fadeTimeUnit="beats" fadeInTime="0.010000000" fadeOutTime="0.000000000">"#), "{xml}");
+        assert!(xml.contains(r#"<Clip time="2.060000000" duration="58.000000000" contentTimeUnit="beats" playStart="2.000000000" fadeTimeUnit="beats" fadeInTime="0.010000000" fadeOutTime="0.000000000" name="Voix">"#), "{xml}");
+        // Each piece is a clip on the arrangement that holds the whole file.
+        assert_eq!(xml.matches(r#"name="Voix">"#).count(), 2);
         assert_eq!(
             xml.matches("<Audio ").count(),
             3,
-            "one event for the bass, two for the voice"
+            "one clip for the bass, two for the voice"
         );
         let (plugin, equaliser) = (xml.find("<ClapPlugin ").unwrap(), xml.rfind("<Equalizer ").unwrap());
         assert!(plugin < equaliser && xml[..plugin].matches("<Equalizer ").count() == 1);

@@ -489,8 +489,12 @@ mod real {
                     .collect()
             });
             let (wet, _) = shift::mix(&analysis, &segments.iter().collect::<Vec<_>>());
-            if wet.len() == audio.channels.len() {
-                audio.channels = wet;
+            // Tessiture takes two channels that carry the same sound for a mono take, and hands
+            // one back: it goes to both sides.
+            if let Some(last) = wet.len().checked_sub(1) {
+                for (index, channel) in audio.channels.iter_mut().enumerate() {
+                    channel.clone_from(&wet[index.min(last)]);
+                }
             }
         }
         // The take and its corrections, as Tessiture saves them: it opens on these notes.
@@ -852,6 +856,29 @@ mod real {
                 "{:?}",
                 saved.shifts
             );
+        }
+
+        #[test]
+        fn a_voice_on_two_channels_that_carry_the_same_sound_is_tuned_on_both() {
+            // As a mono take comes out of a project of the host: the same signal on each side.
+            let melody: Vec<(f32, f32, f32)> = [60.0, 62.0, 64.0, 65.0, 67.0, 69.0, 71.0, 72.0]
+                .iter()
+                .map(|note| (note - 0.4, 0.4, 0.5))
+                .collect();
+            let sung = tessiture::analysis::synth_melody(RATE as f32, &melody, 0.0);
+            let mut audio = Audio {
+                channels: vec![sung.clone(), sung.clone()],
+                rate: RATE,
+            };
+            tune(&mut audio, 1.0, None).unwrap();
+            assert_eq!(audio.channels.len(), 2);
+            assert_eq!(audio.channels[0], audio.channels[1]);
+            assert_eq!(audio.channels[0].len(), sung.len());
+            let heard = analyze_channels(vec![audio.channels[0].clone()], RATE as f32, 0);
+            assert!(!heard.notes.is_empty());
+            for note in &heard.notes {
+                assert!((note.pitch - note.pitch.round()).abs() < 0.12, "{}", note.pitch);
+            }
         }
 
         /// A tune in C major, well in tune, but for its first `wrong` notes, sung a semitone off:
