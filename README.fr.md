@@ -181,7 +181,7 @@ Au-delà des coupes qui dégagent la voix et la grosse caisse :
 par le bouton) : chaque piste montre son rôle, que vous corrigez dans une liste, son fader, son
 panoramique, ses plugins et ses filtres, et le suivi de son fader au fil du morceau. Les réglages
 tiennent en deux rangées en haut, et chaque changement refait le mix. En bas, **écoutez le mix
-avant et après** au même volume (Espace lance, Tab bascule), donnez le tempo, et écrivez le
+avant et après** au même volume (Espace lance, Tab bascule, un clic sur la vue du morceau ou ← → y déplace la lecture, Début revient au départ ; un témoin dit si ce que vous entendez suit déjà les réglages affichés), donnez le tempo, et écrivez le
 projet. La fenêtre est en français ou en anglais, et « Morceau d'essai » charge le morceau
 synthétique pour l'essayer.
 

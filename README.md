@@ -169,7 +169,7 @@ Beyond the cuts that make room for the vocal and the kick drum:
 the button): each track shows its role, which you can set right from a list, its fader, its pan,
 its plugins and filters, and the moves of its fader along the song. The settings are in two rows
 at the top, and every change works the mix out again. At the bottom, **play the mix before and
-after** at the same loudness (Space plays, Tab switches), give the tempo, and write the project.
+after** at the same loudness (Space plays, Tab switches, a click on the view of the song or ← → moves the playback, Home goes back to the start; a sign says whether what you hear already follows the settings shown), give the tempo, and write the project.
 The window is in French or in English, and "Trial song" loads the synthetic song to try it on.
 
 ## Vocals in time

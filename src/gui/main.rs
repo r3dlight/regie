@@ -17,6 +17,7 @@ use regie::{demo, output, wav};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const FACE: Color32 = Color32::from_rgb(23, 25, 31);
 const WELL: Color32 = Color32::from_rgb(14, 16, 21);
@@ -38,6 +39,10 @@ const ROLE_WIDTH: f32 = 152.0;
 const PAN_WIDTH: f32 = 88.0;
 const REMOVE_WIDTH: f32 = 26.0;
 const ROW_HEIGHT: f32 = 46.0;
+/// How long the window says that what is heard has just changed.
+const SAID: Duration = Duration::from_secs(5);
+/// How far the arrow keys and the buttons beside the play button move in the song, in seconds.
+const JUMP: f64 = 10.0;
 /// Bars of the overview of the song under the tracks.
 const OVERVIEW: usize = 480;
 
@@ -140,6 +145,8 @@ struct App {
     opening: Option<(PathBuf, Finished<Result<Opened, String>>)>,
     /// Projects opened since the window came up, to give each a folder of its own for its stems.
     opened: u32,
+    /// When the mix heard was last replaced by one made with new settings.
+    applied: Option<Instant>,
 }
 
 impl App {
@@ -166,6 +173,7 @@ impl App {
             project: None,
             opening: None,
             opened: 0,
+            applied: None,
         };
         if std::env::var("REGIE_DEMO").is_ok_and(|value| value == "1") {
             app.load_demo(&context.egui_ctx);
@@ -410,6 +418,8 @@ impl App {
                         Ok(mix) => {
                             let mix = Arc::new(mix);
                             self.peaks = [overview(&mix, false), overview(&mix, true)];
+                            // Said only when a mix was already there to be heard.
+                            self.applied = self.mix.as_ref().map(|_| Instant::now());
                             self.player.load(Some(mix.clone()));
                             self.mix = Some(mix);
                         }
@@ -1513,9 +1523,83 @@ impl App {
             [pos2(x, rect.top() + 2.0), pos2(x, rect.bottom() - 2.0)],
             Stroke::new(1.5_f32, TEXT),
         );
+        let share = |pointer: Pos2| ((pointer.x - inner.left()) / inner.width()).clamp(0.0, 1.0);
+        if let Some(pointer) = response.hover_pos() {
+            // Where a click would take the playback, and what time that is.
+            let x = inner.left() + inner.width() * share(pointer);
+            painter.line_segment(
+                [pos2(x, rect.top() + 2.0), pos2(x, rect.bottom() - 2.0)],
+                Stroke::new(1.0_f32, mixed(WELL, TEXT, 0.55)),
+            );
+            let label = clock(share(pointer) as f64 * mix.seconds);
+            let left = x + 46.0 > rect.right();
+            painter.text(
+                pos2(if left { x - 5.0 } else { x + 5.0 }, rect.top() + 3.0),
+                if left { Align2::RIGHT_TOP } else { Align2::LEFT_TOP },
+                label,
+                FontId::monospace(11.0),
+                TEXT,
+            );
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         if let Some(pointer) = response.interact_pointer_pos() {
-            let share = ((pointer.x - inner.left()) / inner.width()).clamp(0.0, 1.0) as f64;
-            self.player.seek(share * mix.after.frames() as f64);
+            self.player.seek(share(pointer) as f64 * mix.after.frames() as f64);
+        }
+    }
+
+    /// Moves the playback by so many seconds, within the song.
+    fn jump(&self, mix: &Mix, seconds: f64) {
+        let last = (mix.after.frames() as f64 - 2.0).max(0.0);
+        self.player
+            .seek((self.player.position() + seconds * mix.rate as f64).clamp(0.0, last));
+    }
+
+    /// Says whether what is heard is the mix of the settings shown.
+    fn heard(&mut self, ui: &mut Ui) {
+        let pill = |ui: &mut Ui, tint: Color32, strength: f32, text: &str, busy: bool| {
+            egui::Frame::new()
+                .fill(mixed(FACE, tint, 0.2 * strength))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(9, 3))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if busy {
+                        ui.add(egui::Spinner::new().size(12.0).color(tint));
+                    } else {
+                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 3.5, mixed(FACE, tint, strength));
+                    }
+                    ui.label(RichText::new(text).size(12.0).color(mixed(TEXT_DIM, tint, strength)));
+                });
+        };
+        if self.working.is_some() {
+            let text = self.t(
+                "Réglages modifiés : vous entendez encore le mix précédent…",
+                "Settings changed: you still hear the previous mix…",
+            );
+            pill(ui, WARN, 1.0, text, true);
+            return;
+        }
+        let since = self.applied.map(|at| at.elapsed()).filter(|since| *since < SAID);
+        match since {
+            Some(since) => {
+                // Bright for a while, then it fades into the quiet line.
+                let left = 1.0 - (since.as_secs_f32() / SAID.as_secs_f32()).powi(3);
+                let text = self.t(
+                    "Nouveaux réglages appliqués : c'est ce que vous entendez",
+                    "New settings applied: this is what you hear",
+                );
+                pill(ui, GOOD, 0.35 + 0.65 * left, text, false);
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
+            None => {
+                let text = self.t(
+                    "L'écoute suit les réglages affichés",
+                    "What you hear follows the settings shown",
+                );
+                pill(ui, GOOD, 0.35, text, false);
+            }
         }
     }
 
@@ -1538,6 +1622,36 @@ impl App {
             if button.on_hover_text(self.t("Lecture / pause (Espace)", "Play / pause (Space)")).clicked() {
                 self.player.set_playing(!playing);
             }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let start = round(ui, 28.0, BUTTON, |painter, centre, _| {
+                    painter.rect_filled(Rect::from_center_size(centre + vec2(-5.0, 0.0), vec2(2.5, 11.0)), 0.5, TEXT);
+                    let points = vec![centre + vec2(5.5, -5.5), centre + vec2(-3.0, 0.0), centre + vec2(5.5, 5.5)];
+                    painter.add(Shape::convex_polygon(points, TEXT, Stroke::NONE));
+                });
+                if start
+                    .on_hover_text(self.t("Revenir au début (Début)", "Back to the start (Home)"))
+                    .clicked()
+                {
+                    self.player.seek(0.0);
+                }
+                let back = egui::Button::new(RichText::new("−10 s").size(12.5)).corner_radius(14.0);
+                if ui
+                    .add(back)
+                    .on_hover_text(self.t("Reculer de 10 secondes (←)", "Go back 10 seconds (←)"))
+                    .clicked()
+                {
+                    self.jump(&mix, -JUMP);
+                }
+                let forth = egui::Button::new(RichText::new("+10 s").size(12.5)).corner_radius(14.0);
+                if ui
+                    .add(forth)
+                    .on_hover_text(self.t("Avancer de 10 secondes (→)", "Go forward 10 seconds (→)"))
+                    .clicked()
+                {
+                    self.jump(&mix, JUMP);
+                }
+            });
             let choices = [(false, self.t("Avant", "Before")), (true, self.t("Après", "After"))];
             if let Some(after) = segmented(ui, self.player.after(), &choices) {
                 self.player.set_after(after);
@@ -1551,6 +1665,7 @@ impl App {
             if let Some(error) = &self.player.error {
                 ui.label(dim(format!("{} ({error})", self.t("Pas de sortie audio", "No audio output"))).color(WARN));
             }
+            self.heard(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ready = self.fresh() && self.writing.is_none();
@@ -1650,6 +1765,18 @@ impl eframe::App for App {
             }
             if ctx.input(|input| input.key_pressed(egui::Key::Tab)) {
                 self.player.set_after(!self.player.after());
+            }
+            if let Some(mix) = self.mix.clone() {
+                let pressed = |key| ctx.input(|input| input.key_pressed(key));
+                if pressed(egui::Key::ArrowLeft) {
+                    self.jump(&mix, -JUMP);
+                }
+                if pressed(egui::Key::ArrowRight) {
+                    self.jump(&mix, JUMP);
+                }
+                if pressed(egui::Key::Home) {
+                    self.player.seek(0.0);
+                }
             }
         }
         if self.player.playing() {
