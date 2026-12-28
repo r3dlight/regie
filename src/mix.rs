@@ -9,6 +9,7 @@
 //! starting point by the measures of the literature; the figures they aim at are in [`Rules`].
 
 use crate::align::{self, Aligned, Grid};
+use crate::cache;
 use crate::chain::{self, Device, Style};
 use crate::dawproject::{Band, HIGH_PASS_Q};
 use crate::filters::{Biquad, Coeffs};
@@ -1560,35 +1561,60 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
     let voice = matches!(track.role, Role::Lead | Role::Backing);
     let mut audio = load(&track.path)?;
     let mut track = track.clone();
-    let mut changed = false;
-    // Where the instruments drift from the grid, they are brought back to it; a drift under what
-    // is heard as early or late is left alone.
-    let map = grid
-        .filter(|grid| options.tight > 0.0 && grid.trusted())
-        .and_then(|grid| Map::onto(grid, audio.seconds(), options.tight))
-        .filter(|map| {
-            let (least, most) = map.slides();
-            least.abs().max(most.abs()) > align::IN_TIME
-        });
-    if let Some(grid) = grid.filter(|grid| voice && grid.trusted() && (options.align > 0.0 || map.is_some())) {
-        // The voice is not stretched: its pieces go with the instruments it was sung against.
-        let follow = |seconds: f64| map.as_ref().map_or(0.0, |map| map.slide_at(seconds));
-        let aligned = align::align(&align::mono(&audio.channels), audio.rate, grid, options.align, &follow);
-        if aligned.moved() {
-            audio.channels = align::render(&audio.channels, &aligned);
-            changed = true;
-        }
-        track.aligned = Some(aligned);
-    } else if let Some(map) = map.filter(|_| !voice) {
-        audio.channels = stretch::render(&audio.channels, audio.rate, &map);
-        track.timed = Some(map);
-        changed = true;
+    // The timing is worked out once for a file, a grid and a setting; `id` then names the sound
+    // as it stands, for the steps that follow.
+    let id = cache::key(&(
+        cache::file(&track.path),
+        voice,
+        format!("{grid:?}"),
+        options.align.to_bits(),
+        options.tight.to_bits(),
+    ));
+    let timing = cache::kept(
+        id,
+        |(channels, _, _): &(Option<Vec<Vec<f32>>>, Option<Aligned>, Option<Map>)| {
+            channels.as_deref().map_or(0, cache::weight)
+        },
+        || {
+            // Where the instruments drift from the grid, they are brought back to it; a drift
+            // under what is heard as early or late is left alone.
+            let map = grid
+                .filter(|grid| options.tight > 0.0 && grid.trusted())
+                .and_then(|grid| Map::onto(grid, audio.seconds(), options.tight))
+                .filter(|map| {
+                    let (least, most) = map.slides();
+                    least.abs().max(most.abs()) > align::IN_TIME
+                });
+            if let Some(grid) = grid.filter(|grid| voice && grid.trusted() && (options.align > 0.0 || map.is_some())) {
+                // The voice is not stretched: its pieces go with the instruments it was sung
+                // against.
+                let follow = |seconds: f64| map.as_ref().map_or(0.0, |map| map.slide_at(seconds));
+                let aligned = align::align(&align::mono(&audio.channels), audio.rate, grid, options.align, &follow);
+                let moved = aligned.moved().then(|| align::render(&audio.channels, &aligned));
+                (moved, Some(aligned), None)
+            } else if let Some(map) = map.filter(|_| !voice) {
+                (
+                    Some(stretch::render(&audio.channels, audio.rate, &map)),
+                    None,
+                    Some(map),
+                )
+            } else {
+                (None, None, None)
+            }
+        },
+    );
+    let mut changed = timing.0.is_some();
+    if let Some(channels) = &timing.0 {
+        audio.channels.clone_from(channels);
     }
+    track.aligned.clone_from(&timing.1);
+    track.timed.clone_from(&timing.2);
     let mut tone = Vec::new();
     if options.plugins {
         let treatment = if voice {
             chain::voice(
                 &mut audio,
+                id,
                 options.voice,
                 options.amount,
                 options.tune,
@@ -1600,7 +1626,7 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
                 options.warmth,
             )
         } else {
-            chain::instrument(&mut audio, track.role)
+            chain::instrument(&mut audio, id, track.role)
         };
         changed |= !treatment.devices.is_empty() || !treatment.tone.is_empty();
         track.devices = treatment.devices;
@@ -1641,6 +1667,12 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     if sources.is_empty() {
         return Err(MixError::NoTracks);
     }
+    let clock = std::time::Instant::now();
+    let lap = |what: &str| {
+        if std::env::var_os("REGIE_TIMING").is_some() {
+            eprintln!("{:7.2} s  {what}", clock.elapsed().as_secs_f64());
+        }
+    };
     // First pass: every file is read and measured, and the stems are added as they are, the
     // lead vocals apart from the rest.
     let mut tracks = Vec::new();
@@ -1671,6 +1703,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
             tracks.push(track);
         }
     }
+    lap("read and measured");
     // Second pass, if asked: the voices are put on the grid that the other tracks play on, and
     // each track goes through the plugins it needs. From here on the tracks are what comes out.
     let grid = ((options.align > 0.0 || options.tight > 0.0) && options.bpm > 0.0).then(|| {
@@ -1686,6 +1719,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
             }
         }
     }
+    lap("timed and treated");
     let frames = raw_rest[0].len();
     let seconds = frames as f64 / rate as f64;
     let length = frames / (rate as f64 * loudness::HOP).round() as usize;
@@ -1723,6 +1757,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
         }
     }
 
+    lap("balanced");
     // The rides. Those of the other tracks must leave each as loud as it was on the whole, or
     // they would undo the balance.
     // A voice made of several takes first has them brought to one level: the fader then follows
@@ -1809,6 +1844,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
         }
     }
 
+    lap("rides and pans");
     // The mix is rendered once, the lead vocals apart from the rest. What is heard then has the
     // last word on where the vocal sits; and every fader moves by the same amount, on half
     // decibels, to put the peak of the whole where it was asked.
@@ -1865,6 +1901,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     let is = figures(&tracks, &after, rate, heard(&lead, &rest, &sung, rate));
     drop((lead, rest));
 
+    lap("rendered and measured");
     // The stems as they were, at the loudness of the proposal: a fair comparison.
     let matching = 10f64.powf((is.loudness - was.loudness) / 20.0);
     let ceiling = 10f64.powf(-0.1 / 20.0) / peak_of(&raw).max(1e-9);
@@ -2345,6 +2382,37 @@ mod tests {
             assert_eq!(left > right, pan < 0.0);
         }
         assert!(pan_gains(1.0).0.abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_mix_made_again_from_what_was_kept_is_the_same_mix() {
+        let folder = Folder::new("kept");
+        let sources = folder.song(16.0);
+        let options = Options {
+            bpm: demo::BPM,
+            ..Options::assisted()
+        };
+        let first = mix(&sources, &options).unwrap();
+        // Another plate in between: only the last step of the voices is made again.
+        let wetter = mix(
+            &sources,
+            &Options {
+                plate: 0.3,
+                ..options.clone()
+            },
+        )
+        .unwrap();
+        let again = mix(&sources, &options).unwrap();
+        assert_eq!(first.after, again.after);
+        assert_eq!(first.tracks.len(), again.tracks.len());
+        for (one, other) in first.tracks.iter().zip(&again.tracks) {
+            assert_eq!(one.devices, other.devices);
+            assert_eq!(one.ride, other.ride);
+            assert_eq!(one.volume_db, other.volume_db);
+        }
+        if chain::AVAILABLE {
+            assert_ne!(first.after, wetter.after);
+        }
     }
 
     #[test]

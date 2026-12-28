@@ -320,10 +320,39 @@ pub fn range_db(audio: &Audio) -> f64 {
 /// Épure, held by Relief, then coloured, as the style says. With `breaths`, Épure leaves the
 /// breaths alone and says where they are, for the fader to come down on them. `plate` is the
 /// share of the plate reverb Tôle put last (0 for none), set to the tempo `bpm`.
+/// One step of the treatment of a track, done once for a sound and a setting: `id` names the
+/// sound that comes in and, afterwards, the one that goes out.
+#[cfg(feature = "plugins")]
+fn step<T: Clone + Send + Sync + 'static>(
+    audio: &mut Audio,
+    id: &mut u64,
+    name: &str,
+    setting: String,
+    run: impl FnOnce(&mut Audio) -> T,
+) -> T {
+    use crate::cache;
+    *id = cache::key(&(*id, name, setting));
+    let mut made = false;
+    let kept = cache::kept(
+        *id,
+        |(channels, _): &(Vec<Vec<f32>>, T)| cache::weight(channels),
+        || {
+            made = true;
+            let out = run(audio);
+            (audio.channels.clone(), out)
+        },
+    );
+    if !made {
+        audio.channels.clone_from(&kept.0);
+    }
+    kept.1.clone()
+}
+
 #[cfg(feature = "plugins")]
 #[allow(clippy::too_many_arguments)]
 pub fn voice(
     audio: &mut Audio,
+    mut id: u64,
     style: Style,
     amount: f64,
     tune: f64,
@@ -341,7 +370,10 @@ pub fn voice(
     let mut devices = Vec::new();
     let mut shake = None;
     if tune > 0.0 || steady > 0.0 || warmth > 0.0 {
-        let (device, found) = real::tune(audio, tune.min(1.0), key, steady.clamp(0.0, 1.0));
+        let (tune, steady) = (tune.min(1.0), steady.clamp(0.0, 1.0));
+        let (device, found) = step(audio, &mut id, "tune", format!("{tune} {key:?} {steady}"), |audio| {
+            real::tune(audio, tune, key, steady)
+        });
         devices.extend(device);
         shake = found.filter(|found| found.shaky > 0);
     }
@@ -357,10 +389,22 @@ pub fn voice(
             });
         }
     }
-    let (cleaner, found) = real::clean(audio, &recipe, breaths);
+    let (cleaner, found) = step(audio, &mut id, "clean", format!("{recipe:?} {breaths}"), |audio| {
+        real::clean(audio, &recipe, breaths)
+    });
     devices.extend(cleaner);
-    devices.extend(real::compress(audio, &recipe.squeeze));
-    devices.extend(real::reverb(audio, plate, bpm));
+    devices.extend(step(
+        audio,
+        &mut id,
+        "compress",
+        format!("{:?}", recipe.squeeze),
+        |audio| real::compress(audio, &recipe.squeeze),
+    ));
+    if plate > 0.0 {
+        devices.extend(step(audio, &mut id, "plate", format!("{plate} {bpm}"), |audio| {
+            real::reverb(audio, plate, bpm)
+        }));
+    }
     Treatment {
         devices,
         tone: recipe.tone,
@@ -373,6 +417,7 @@ pub fn voice(
 #[cfg(not(feature = "plugins"))]
 pub fn voice(
     _audio: &mut Audio,
+    _id: u64,
     _style: Style,
     _amount: f64,
     _tune: f64,
@@ -388,12 +433,20 @@ pub fn voice(
 
 /// Puts a compressor on an instrument if its level ranges widely enough to need one.
 #[cfg(feature = "plugins")]
-pub fn instrument(audio: &mut Audio, role: Role) -> Treatment {
+pub fn instrument(audio: &mut Audio, mut id: u64, role: Role) -> Treatment {
     let mut devices = Vec::new();
     if let Some((least, squeeze)) = need(role) {
-        if range_db(audio) >= least {
-            devices.extend(real::compress(audio, &squeeze));
-        }
+        devices.extend(step(
+            audio,
+            &mut id,
+            "instrument",
+            format!("{least} {squeeze:?}"),
+            |audio| {
+                (range_db(audio) >= least)
+                    .then(|| real::compress(audio, &squeeze))
+                    .flatten()
+            },
+        ));
     }
     Treatment {
         devices,
@@ -405,7 +458,7 @@ pub fn instrument(audio: &mut Audio, role: Role) -> Treatment {
 
 /// Without the plugins, an instrument is left as it is.
 #[cfg(not(feature = "plugins"))]
-pub fn instrument(_audio: &mut Audio, _role: Role) -> Treatment {
+pub fn instrument(_audio: &mut Audio, _id: u64, _role: Role) -> Treatment {
     Treatment::default()
 }
 

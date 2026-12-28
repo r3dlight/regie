@@ -1,4 +1,5 @@
 pub mod align;
+pub mod cache;
 pub mod chain;
 pub mod dawproject;
 pub mod demo;
