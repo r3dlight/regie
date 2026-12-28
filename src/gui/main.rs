@@ -11,7 +11,7 @@ use player::Player;
 use regie::dawproject::Band;
 use regie::listen::Listener;
 use regie::mix::{self, Mix, MixError, Options, Ride, Source, Track};
-use regie::reference::{self, Gap, Profile};
+use regie::reference::{self, Gap, Lever, Profile};
 use regie::report::{self, Lang};
 use regie::roles::{self, Reading, Role};
 use regie::session::{self, Held, Session, Standing};
@@ -170,6 +170,8 @@ struct App {
     reference_file: Option<Finished<Option<Result<Profile, String>>>>,
     /// What went wrong with the last reference, if anything.
     reference_note: Option<String>,
+    /// The proposals that were turned down, by the reference they came from.
+    refused: Vec<(String, Lever)>,
 }
 
 impl App {
@@ -207,6 +209,7 @@ impl App {
             listen_name: String::new(),
             reference_file: None,
             reference_note: None,
+            refused: Vec::new(),
         };
         if std::env::var("REGIE_DEMO").is_ok_and(|value| value == "1") {
             app.load_demo(&context.egui_ctx);
@@ -732,7 +735,7 @@ impl App {
                     });
                 }
             });
-            let (Some(reference), Some(mine)) = (&chosen, &self.mine) else {
+            let (Some(reference), Some(mine)) = (&chosen, &self.mine.clone()) else {
                 if chosen.is_some() {
                     ui.label(dim(self.t(
                         "Le mix est trop court pour y être comparé (vingt secondes au moins).",
@@ -818,6 +821,93 @@ impl App {
                             ui.painter().circle_filled(dot.center(), 3.0, WARN);
                             ui.label(RichText::new(line).size(13.0));
                         });
+                    }
+                    // What could be done about it: each to take or to leave.
+                    let proposals = gap.proposals(lang, mine, reference);
+                    let mut act = None;
+                    if !proposals.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(caps(self.t("Pour s'en rapprocher", "To come closer to it")));
+                    }
+                    for proposal in &proposals {
+                        let refused = self
+                            .refused
+                            .iter()
+                            .any(|(name, lever)| name == &reference.name && *lever == proposal.lever);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spacing_mut().button_padding = vec2(10.0, 3.0);
+                            let ink = if refused { TEXT_DIM } else { TEXT };
+                            ui.label(RichText::new(&proposal.text).size(13.0).color(ink));
+                            if refused {
+                                ui.label(dim(self.t("· refusée", "· turned down")));
+                                if ui.add(ghost(self.t("Reproposer", "Propose again"))).clicked() {
+                                    act = Some((proposal.lever, 0.0));
+                                }
+                            } else {
+                                let apply = ui.add(primary(self.t("Appliquer", "Apply"))).on_hover_text(self.t(
+                                    "Applique ce changement au mix, qui est mesuré à nouveau. C'est un pas vers la référence, pas tout l'écart d'un coup : s'il en reste, Régie le reproposera. Le changement se voit dans les filtres de chaque piste et reste modifiable dans Bitwig.",
+                                    "Applies this change to the mix, which is measured again. It is a step towards the reference, not the whole gap at once: if some is left, Régie will propose again. The change shows in the filters of each track and can still be changed in Bitwig.",
+                                ));
+                                if apply.clicked() {
+                                    act = Some((proposal.lever, proposal.change));
+                                }
+                                let refuse = ui.button(self.t("Refuser", "Turn down")).on_hover_text(self.t(
+                                    "Laisse le mix comme il est sur ce point, et ne le propose plus pour cette référence.",
+                                    "Leaves the mix as it is on this point, and no longer proposes it for this reference.",
+                                ));
+                                if refuse.clicked() {
+                                    self.refused.push((reference.name.clone(), proposal.lever));
+                                }
+                            }
+                        });
+                    }
+                    // What was taken so far, and the way back.
+                    let toward = self.options.toward;
+                    if toward != [0.0; 4] {
+                        let names = [
+                            self.t("graves", "lows"),
+                            self.t("bas-médiums", "low mids"),
+                            self.t("médiums", "mids"),
+                            self.t("aigus", "highs"),
+                        ];
+                        let taken: Vec<String> = names
+                            .iter()
+                            .zip(toward)
+                            .filter(|(_, gain)| *gain != 0.0)
+                            .map(|(name, gain)| format!("{name} {} dB", lang.signed(gain)))
+                            .collect();
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(format!("{} {}", self.t("Appliqué au mix :", "Applied to the mix:"), taken.join(", ")))
+                                    .size(13.0)
+                                    .color(GOOD),
+                            );
+                            if ui.add(ghost(self.t("Tout annuler", "Undo all"))).clicked() {
+                                self.options.toward = [0.0; 4];
+                                self.changed(ui.ctx());
+                            }
+                        });
+                    }
+                    match act {
+                        Some((lever, 0.0)) => self
+                            .refused
+                            .retain(|(name, refused)| !(name == &reference.name && *refused == lever)),
+                        Some((Lever::Tone(zone), change)) => {
+                            let most = mix::TOWARD_MOST;
+                            self.options.toward[zone] = (self.options.toward[zone] + change).clamp(-most, most);
+                            self.changed(ui.ctx());
+                        }
+                        Some((Lever::Ride, change)) => {
+                            if self.options.ride == Ride::None {
+                                self.options.ride = Ride::Lead;
+                            }
+                            self.options.ride_depth = (self.options.ride_depth + change).clamp(0.5, 2.0);
+                            self.changed(ui.ctx());
+                        }
+                        None => {}
                     }
                 });
             });

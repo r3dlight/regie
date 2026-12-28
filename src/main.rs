@@ -37,6 +37,9 @@ Options
       --reference <f>     un morceau dont vous aimez le mix, pour y comparer le vôtre : un fichier
                           (WAV, ou tout format que lit ffmpeg) ou le nom d'une référence déjà
                           mesurée. Seules ses mesures sont gardées, jamais le son
+      --tone <g,b,m,a>    ce qui est donné à tout le mix dans les graves, les bas-médiums, les
+                          médiums et les aigus, en dB (de −6 à 6) : ce que propose la
+                          comparaison à une référence
       --listen <nom>      mesure ce que joue l'ordinateur (un titre en streaming) et le garde
                           sous ce nom ; Entrée pour terminer
       --tight <%>         part du chemin que les instruments qui s'écartent du clic font vers lui,
@@ -95,6 +98,9 @@ Options
       --reference <f>     a song whose mix you like, to hold yours against: a file (WAV, or
                           anything ffmpeg reads) or the name of a reference measured before.
                           Only its figures are kept, never the sound
+      --tone <l,lm,m,h>   what the whole mix is given in the lows, the low mids, the mids and
+                          the highs, in dB (from −6 to 6): what holding it against a
+                          reference proposes
       --listen <name>     measures what the computer plays (a streamed song) and keeps it
                           under that name; Enter to end
       --tight <%>         share of the way the instruments that drift from the click go back to
@@ -230,6 +236,27 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--no-takes" => parsed.options.takes = false,
+            "--tone" => {
+                let text = value(arg)?;
+                let wrong = || {
+                    format!(
+                        "--tone {text} : {}",
+                        lang.pick(
+                            "quatre nombres de −6 à 6 séparés par des virgules (graves, bas-médiums, médiums, aigus)",
+                            "four numbers from −6 to 6 with commas between (lows, low mids, mids, highs)"
+                        )
+                    )
+                };
+                let gains: Vec<f64> = text
+                    .split(',')
+                    .map(|gain| gain.trim().replace('−', "-").parse().ok())
+                    .collect::<Option<_>>()
+                    .ok_or_else(wrong)?;
+                parsed.options.toward = gains.try_into().map_err(|_| wrong())?;
+                if parsed.options.toward.iter().any(|gain| gain.abs() > mix::TOWARD_MOST) {
+                    return Err(wrong());
+                }
+            }
             "--role" => {
                 let text = value(arg)?;
                 let wrong = || {

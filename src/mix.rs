@@ -56,6 +56,10 @@ pub struct Options {
     /// How far the fader of a voice comes down on its breaths, in decibels: 0 leaves them to
     /// the plugin that cleans the voice. The breaths stay, lower: needs the plugins to find them.
     pub breaths: f64,
+    /// What the whole mix is given in the lows, the low mids, the mids and the highs, in
+    /// decibels, to bring its balance towards a reference: the same band on every track, which
+    /// is what one equaliser on the mix would do, and can be undone track by track.
+    pub toward: [f64; 4],
     /// Whether the takes of a voice made of several (a comp) are brought to one level before
     /// the fader follows it.
     pub takes: bool,
@@ -71,6 +75,48 @@ pub struct Options {
     /// The scale the voices are tuned to: the major scale on this root (0 for C), which is also
     /// its relative minor, or `None` to read it from what is sung.
     pub key: Option<u8>,
+}
+
+/// The most the mix is given in a part of the spectrum to meet a reference, in decibels. A
+/// choice: past that, the difference is in the arrangement or the mastering, not in the mix.
+pub const TOWARD_MOST: f64 = 6.0;
+
+impl Options {
+    /// The bands that give the mix what [`Options::toward`] says, the same on every track: a
+    /// shelf under 110 Hz, bells around 250 Hz and 1.4 kHz, a shelf above 4.5 kHz.
+    pub fn toward_bands(&self) -> Vec<Band> {
+        let gains = self.toward.map(|gain| half(gain.clamp(-TOWARD_MOST, TOWARD_MOST)));
+        let mut bands = Vec::new();
+        if gains[0] != 0.0 {
+            bands.push(Band::Shelf {
+                frequency: 110.0,
+                gain_db: gains[0],
+                high: false,
+            });
+        }
+        if gains[1] != 0.0 {
+            bands.push(Band::Bell {
+                frequency: 250.0,
+                q: 0.9,
+                gain_db: gains[1],
+            });
+        }
+        if gains[2] != 0.0 {
+            bands.push(Band::Bell {
+                frequency: 1_400.0,
+                q: 0.6,
+                gain_db: gains[2],
+            });
+        }
+        if gains[3] != 0.0 {
+            bands.push(Band::Shelf {
+                frequency: 4_500.0,
+                gain_db: gains[3],
+                high: true,
+            });
+        }
+        bands
+    }
 }
 
 impl Default for Options {
@@ -89,6 +135,7 @@ impl Default for Options {
             breaths: 6.0,
             plate: 0.15,
             takes: true,
+            toward: [0.0; 4],
             per_beat: 4,
             tight: 0.0,
             plugins: false,
@@ -593,6 +640,9 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
             gain_db: -Rules::behind(role),
             high: true,
         });
+    }
+    if loudness.is_some() {
+        bands.extend(options.toward_bands());
     }
     let (power, spectrum) = if bands.is_empty() {
         (raw_power, raw_spectrum)
@@ -1558,6 +1608,7 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
         });
     }
     bands.extend(tone);
+    bands.extend(options.toward_bands());
     let heard = as_heard(&audio, &bands);
     track.power = loudness::weighted_power(&heard, audio.rate, Measure::TRACK);
     track.spectrum = spectrum::bands(&heard, audio.rate);

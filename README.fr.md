@@ -69,6 +69,8 @@ regie --demo /tmp/essai && regie /tmp/essai
 | `--bpm <tempo>` | Tempo du morceau, 120 par défaut. Le son n'est pas étiré ; le tempo place l'automation, donc ne le changez pas ensuite dans l'hôte. Donné, les voix sont calées. |
 | `--align <%>` | Part du chemin que les voix font vers la grille, 50 par défaut ; 0 pour aucun. |
 | `--plate <%>` | Part de la réverbe à plaque Tôle posée sur les voix, après le compresseur : point de départ « voix proche », durée de deux temps au tempo du morceau (entre 0,9 et 2,5 s). 15 par défaut ; 0 pour aucune. |
+| `--tone <g,b,m,a>` | Ce qui est donné à tout le mix dans les graves, les bas-médiums, les médiums et les aigus, en dB (de −6 à 6) : ce que propose la comparaison à une référence. |
+| `--no-takes` | Ne pas mettre au même niveau les prises d'une piste faite de plusieurs (comping). Par défaut, dans un projet Bitwig, chaque prise d'une voix est ramenée au niveau des autres par un palier du fader au raccord (4 dB au plus), puis le fader suit. |
 | `--breaths <dB>` | Ce dont le fader d'une voix descend sur chacune de ses respirations, par des points d'automation : elles restent dans la prise, moins fortes. 6 par défaut ; 0 pour les laisser à Épure. Il faut les plugins pour les trouver. |
 | `--reference <f>` | Un morceau dont vous aimez le mix, pour y comparer le vôtre : un fichier (WAV, ou tout format que lit `ffmpeg`) ou le nom d'une référence déjà mesurée. La comparaison s'affiche après le rapport. |
 | `--listen <nom>` | Mesure ce que joue l'ordinateur (un titre en streaming) et le garde sous ce nom ; Entrée pour terminer. |
@@ -349,7 +351,12 @@ Deux façons de la mesurer, dans la fenêtre (carte « Référence ») comme en 
   de l'ordinateur par `parec` (PipeWire ou PulseAudio). Coupez la normalisation du volume dans le
   lecteur, et ne laissez rien d'autre jouer pendant ce temps.
 
-La comparaison dit où le mix s'écarte, par zone et au demi-décibel ; elle ne change rien d'elle-même.
+La comparaison dit où le mix s'écarte, par zone et au demi-décibel, puis propose de quoi s'en
+rapprocher : un filtre par zone (étagère sous 110 Hz, cloches à 250 Hz et 1,4 kHz, étagère
+au-dessus de 4,5 kHz), le même sur toutes les pistes, et un suivi du fader plus ou moins ample.
+Chaque proposition s'applique ou se refuse (boutons dans la fenêtre, `--tone` en ligne de
+commande) ; rien n'est changé sans cela. Une proposition est un pas de 3 dB au plus : le mix est
+mesuré à nouveau, et le reste est reproposé. La largeur et les crêtes sont dites, sans proposition.
 Un écart de moins de 1,5 dB n'est pas signalé. Un mix avant mastering a des crêtes plus hautes
 qu'un titre publié : c'est attendu.
 

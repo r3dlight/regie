@@ -269,6 +269,79 @@ impl Gap {
     }
 }
 
+/// What a proposal would change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lever {
+    /// One of the [`ZONES`]: decibels to give the whole mix there.
+    Tone(usize),
+    /// How far the faders follow: what to add to the depth of the rides, 1 being the usual.
+    Ride,
+}
+
+/// A change to the mix that would bring it towards the reference: to take or to leave.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proposal {
+    pub lever: Lever,
+    pub change: f64,
+    pub text: String,
+}
+
+/// The most one proposal moves a part of the spectrum, in decibels: a step towards the
+/// reference, measured again before the next.
+const TONE_STEP: f64 = 3.0;
+const RIDE_STEP: f64 = 0.25;
+
+impl Gap {
+    /// What could be changed in the mix to bring it towards the reference, where they differ
+    /// enough to be worth it. The width and the height of the peaks are told by
+    /// [`Gap::advice`] and have no proposal: the first is a matter of arrangement and of pans
+    /// that are the mixer's to choose, the second of mastering.
+    pub fn proposals(&self, lang: Lang, mix: &Profile, reference: &Profile) -> Vec<Proposal> {
+        let mut proposals = Vec::new();
+        let zones = [
+            lang.pick("Graves : étagère sous 110 Hz", "Lows: shelf under 110 Hz"),
+            lang.pick("Bas-médiums : cloche à 250 Hz", "Low mids: bell at 250 Hz"),
+            lang.pick("Médiums : cloche à 1,4 kHz", "Mids: bell at 1.4 kHz"),
+            lang.pick("Aigus : étagère au-dessus de 4,5 kHz", "Highs: shelf above 4.5 kHz"),
+        ];
+        for (zone, name) in zones.into_iter().enumerate() {
+            let gap = self.zone(mix, reference, zone);
+            if gap.abs() >= TONE_WORTH {
+                let change = (-gap).clamp(-TONE_STEP, TONE_STEP);
+                proposals.push(Proposal {
+                    lever: Lever::Tone(zone),
+                    change,
+                    text: format!(
+                        "{name}, {} dB {}",
+                        lang.signed(change),
+                        lang.pick("sur toutes les pistes", "on every track")
+                    ),
+                });
+            }
+        }
+        if self.range_lu.abs() >= OTHER_WORTH {
+            let change = if self.range_lu > 0.0 { RIDE_STEP } else { -RIDE_STEP };
+            proposals.push(Proposal {
+                lever: Lever::Ride,
+                change,
+                text: if change > 0.0 {
+                    lang.pick(
+                        "Nuances : suivi du fader plus ample (+25 %), pour resserrer le volume",
+                        "Dynamics: deeper fader moves (+25 %), to even the loudness out",
+                    )
+                } else {
+                    lang.pick(
+                        "Nuances : suivi du fader moins ample (−25 %), pour laisser respirer",
+                        "Dynamics: shallower fader moves (−25 %), to let the song breathe",
+                    )
+                }
+                .to_string(),
+            });
+        }
+        proposals
+    }
+}
+
 /// A name that can be the name of a file.
 fn slug(name: &str) -> String {
     let kept: String = name
@@ -393,6 +466,27 @@ pub fn lines(lang: Lang, mix: &Profile, reference: &Profile) -> Vec<String> {
         );
     }
     lines.extend(advice.into_iter().map(|line| format!("    {line}")));
+    let proposals = gap.proposals(lang, mix, reference);
+    if !proposals.is_empty() {
+        lines.push(
+            lang.pick("  Pour s'en rapprocher :", "  To come closer to it:")
+                .to_string(),
+        );
+        lines.extend(proposals.iter().map(|proposal| format!("    {}", proposal.text)));
+        let mut tone = [0.0; 4];
+        for proposal in &proposals {
+            if let Lever::Tone(zone) = proposal.lever {
+                tone[zone] = proposal.change;
+            }
+        }
+        if tone != [0.0; 4] {
+            lines.push(format!(
+                "    {} --tone {}",
+                lang.pick("Pour appliquer le timbre :", "To apply the tone:"),
+                tone.map(|gain| format!("{gain}")).join(",")
+            ));
+        }
+    }
     lines
 }
 
@@ -467,6 +561,33 @@ mod tests {
             "{advice:?}"
         );
         assert!(advice.iter().any(|line| line.contains("plus étroit")), "{advice:?}");
+    }
+
+    #[test]
+    fn what_is_proposed_goes_towards_the_reference_by_steps() {
+        let reference = Profile::of("ref", &song(30.0, 0.5, false, false)).unwrap();
+        let mix = Profile::of("mix", &song(30.0, 0.5, true, false)).unwrap();
+        let gap = Gap::between(&mix, &reference);
+        let proposals = gap.proposals(Lang::Fr, &mix, &reference);
+        let highs = proposals
+            .iter()
+            .find(|proposal| proposal.lever == Lever::Tone(3))
+            .unwrap();
+        assert_eq!(highs.change, 3.0, "a step, not the whole gap at once");
+        assert!(highs.text.contains("+3,0 dB"), "{}", highs.text);
+        let lows = proposals
+            .iter()
+            .find(|proposal| proposal.lever == Lever::Tone(0))
+            .unwrap();
+        assert!(lows.change < 0.0);
+        // Nothing to propose against itself.
+        assert!(Gap::between(&mix, &mix).proposals(Lang::Fr, &mix, &mix).is_empty());
+        let swelling = Profile::of("swelling", &song(40.0, 0.5, false, true)).unwrap();
+        let even = Profile::of("even", &song(40.0, 0.5, false, false)).unwrap();
+        let ride = Gap::between(&swelling, &even).proposals(Lang::Fr, &swelling, &even);
+        assert!(ride
+            .iter()
+            .any(|proposal| proposal.lever == Lever::Ride && proposal.change > 0.0));
     }
 
     #[test]

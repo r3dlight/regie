@@ -65,6 +65,8 @@ regie --demo /tmp/trial && regie /tmp/trial
 | `--bpm <tempo>` | Tempo of the song, 120 by default. The sound is not stretched; the tempo places the automation, so do not change it in the host afterwards. When it is given, the vocals are put in time. |
 | `--align <%>` | Share of the way the vocals go to the grid, 50 by default; 0 for none. |
 | `--plate <%>` | Share of the plate reverb Tôle put on the vocals, after the compressor: its "close vocal" start, a decay of two beats at the tempo of the song (between 0.9 and 2.5 s). 15 by default; 0 for none. |
+| `--tone <l,lm,m,h>` | What the whole mix is given in the lows, the low mids, the mids and the highs, in dB (from −6 to 6): what holding it against a reference proposes. |
+| `--no-takes` | Do not bring to one level the takes of a track made of several (a comp). By default, in a Bitwig project, each take of a vocal is brought to the level of the others by a step of the fader at the join (4 dB at most), then the fader follows. |
 | `--breaths <dB>` | How far the fader of a voice comes down on each of its breaths, by automation points: they stay in the take, lower. 6 by default; 0 to leave them to Épure. The plugins are needed to find them. |
 | `--reference <f>` | A song whose mix you like, to hold yours against: a file (WAV, or anything `ffmpeg` reads) or the name of a reference measured before. The comparison is printed after the report. |
 | `--listen <name>` | Measures what the computer plays (a streamed song) and keeps it under that name; Enter to end. |
@@ -328,8 +330,12 @@ Two ways to measure it, in the window (the "Reference" card) as on the command l
   of the computer through `parec` (PipeWire or PulseAudio). Turn off loudness normalisation in the
   player, and let nothing else play meanwhile.
 
-The comparison says where the mix differs, by zone and to the half decibel; it changes nothing by
-itself. A gap under 1.5 dB is not reported. A mix before mastering has higher peaks than a
+The comparison says where the mix differs, by zone and to the half decibel, then proposes what
+would bring it closer: one filter per zone (shelf under 110 Hz, bells at 250 Hz and 1.4 kHz,
+shelf above 4.5 kHz), the same on every track, and deeper or shallower fader moves. Each proposal
+is applied or turned down (buttons in the window, `--tone` on the command line); nothing changes
+without that. A proposal is a step of 3 dB at most: the mix is measured again and what is left
+is proposed again. The width and the peaks are told, with no proposal. A gap under 1.5 dB is not reported. A mix before mastering has higher peaks than a
 released song: that is expected.
 
 ## Sources
