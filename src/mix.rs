@@ -56,6 +56,10 @@ pub struct Options {
     /// How far the fader of a voice comes down on its breaths, in decibels: 0 leaves them to
     /// the plugin that cleans the voice. The breaths stay, lower: needs the plugins to find them.
     pub breaths: f64,
+    /// How far the held notes of a voice that shake are steadied (0 for not at all, 1 for all
+    /// the way the rule allows), and the most a shaky voice is warmed, in decibels.
+    pub steady: f64,
+    pub warmth: f64,
     /// What the whole mix is given in the lows, the low mids, the mids and the highs, in
     /// decibels, to bring its balance towards a reference: the same band on every track, which
     /// is what one equaliser on the mix would do, and can be undone track by track.
@@ -143,6 +147,8 @@ impl Default for Options {
             amount: 1.0,
             tune: 0.0,
             key: None,
+            steady: 0.0,
+            warmth: 0.0,
         }
     }
 }
@@ -156,6 +162,8 @@ impl Options {
             tight: 1.0,
             plugins: chain::AVAILABLE,
             tune: 0.5,
+            steady: 0.5,
+            warmth: 1.5,
             depth: true,
             build_up: true,
             ..Self::default()
@@ -390,6 +398,8 @@ pub struct Track {
     pub timed: Option<Map>,
     /// Where the voice breathes, from and to in seconds: the fader comes down there.
     pub breaths: Vec<(f64, f64)>,
+    /// What was found of a voice that shakes, and what was done about it.
+    pub shake: Option<chain::Shake>,
     /// Where the track goes from one take to another, in seconds, and what the fader gives each
     /// take to bring them to one level, in decibels: one more than there are joins, or none.
     pub joins: Vec<f64>,
@@ -682,6 +692,7 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         aligned: None,
         timed: None,
         breaths: Vec::new(),
+        shake: None,
         joins: source.joins.clone(),
         takes: Vec::new(),
         devices: Vec::new(),
@@ -1585,6 +1596,8 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
                 options.breaths > 0.0,
                 options.plate,
                 options.bpm,
+                options.steady,
+                options.warmth,
             )
         } else {
             chain::instrument(&mut audio, track.role)
@@ -1592,6 +1605,7 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
         changed |= !treatment.devices.is_empty() || !treatment.tone.is_empty();
         track.devices = treatment.devices;
         track.breaths = treatment.breaths;
+        track.shake = treatment.shake;
         tone = treatment.tone;
     }
     if !changed {

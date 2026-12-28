@@ -226,6 +226,9 @@ pub enum Summary {
         notes: usize,
         moved: usize,
         strength: f64,
+        /// The notes whose shaking pitch was steadied, and by how much of the way.
+        steadied: usize,
+        steady: f64,
     },
     /// Épure: the most it takes off each thing, in decibels.
     Cleaned {
@@ -266,7 +269,27 @@ pub struct Treatment {
     pub tone: Vec<Band>,
     /// Where the voice breathes, from and to in seconds, when the fader is to take the breaths.
     pub breaths: Vec<(f64, f64)>,
+    /// What was found of a voice that shakes, and what was done about it.
+    pub shake: Option<Shake>,
 }
+
+/// A voice whose held notes shake: how many of them, and what was done.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shake {
+    /// Notes held long enough to tell.
+    pub held: usize,
+    /// Those whose pitch or level shakes.
+    pub shaky: usize,
+    /// Those whose pitch was steadied in Tessiture.
+    pub steadied: usize,
+    /// What the voice was given at [`WARM_HZ`] to warm it, in decibels.
+    pub warmth_db: f64,
+}
+
+/// Where a fragile voice is warmed: its body, under the muddy low mids.
+pub const WARM_HZ: f64 = 220.0;
+/// The share of shaky notes from which a voice gets all the warmth it is allowed.
+const FRAGILE: f64 = 0.4;
 
 /// Whether the plugins are built in.
 pub const AVAILABLE: bool = cfg!(feature = "plugins");
@@ -308,14 +331,31 @@ pub fn voice(
     breaths: bool,
     plate: f64,
     bpm: f64,
+    steady: f64,
+    warmth: f64,
 ) -> Treatment {
     let mut recipe = Recipe::of(style).at(amount);
     if breaths {
         recipe.breath_db = 0.0;
     }
     let mut devices = Vec::new();
-    if tune > 0.0 {
-        devices.extend(real::tune(audio, tune.min(1.0), key));
+    let mut shake = None;
+    if tune > 0.0 || steady > 0.0 || warmth > 0.0 {
+        let (device, found) = real::tune(audio, tune.min(1.0), key, steady.clamp(0.0, 1.0));
+        devices.extend(device);
+        shake = found.filter(|found| found.shaky > 0);
+    }
+    // A voice that shakes is a voice that sounds thin: a little body steadies what is heard.
+    if let Some(shake) = &mut shake {
+        let share = shake.shaky as f64 / shake.held.max(1) as f64;
+        shake.warmth_db = (warmth * (share / FRAGILE).min(1.0) * 2.0).round() / 2.0;
+        if shake.warmth_db > 0.0 {
+            recipe.tone.push(Band::Bell {
+                frequency: WARM_HZ,
+                gain_db: shake.warmth_db,
+                q: 0.8,
+            });
+        }
     }
     let (cleaner, found) = real::clean(audio, &recipe, breaths);
     devices.extend(cleaner);
@@ -325,6 +365,7 @@ pub fn voice(
         devices,
         tone: recipe.tone,
         breaths: found,
+        shake,
     }
 }
 
@@ -339,6 +380,8 @@ pub fn voice(
     _breaths: bool,
     _plate: f64,
     _bpm: f64,
+    _steady: f64,
+    _warmth: f64,
 ) -> Treatment {
     Treatment::default()
 }
@@ -356,6 +399,7 @@ pub fn instrument(audio: &mut Audio, role: Role) -> Treatment {
         devices,
         tone: Vec::new(),
         breaths: Vec::new(),
+        shake: None,
     }
 }
 
@@ -367,7 +411,7 @@ pub fn instrument(_audio: &mut Audio, _role: Role) -> Treatment {
 
 #[cfg(feature = "plugins")]
 mod real {
-    use super::{Device, Reading, Recipe, Squeeze, Summary};
+    use super::{Device, Reading, Recipe, Shake, Squeeze, Summary};
     use crate::loudness::{self, Measure};
     use crate::wav::Audio;
     use epure::clean::{kind, Cleaner, Settings as Cleaning};
@@ -470,10 +514,118 @@ mod real {
     /// A note nearer to its target than this is in tune: a tenth of a semitone.
     const IN_TUNE: f32 = 0.1;
 
-    pub fn tune(audio: &mut Audio, strength: f64, given: Option<u8>) -> Option<Device> {
+    /// A note is held, for what follows, from this long, in seconds.
+    const HELD_NOTE: f32 = 0.35;
+    /// What is slower than this window is the drift of the note, not its shaking. As Tessiture.
+    const DRIFT_WINDOW: f32 = 0.25;
+    /// The start and the end of a note are left out: the pitch is on its way there. In seconds.
+    const EDGE: f32 = 0.05;
+    /// From this likeness to itself one period later, the movement is a vibrato, not a tremble.
+    const REGULAR: f32 = 0.5;
+    /// A vibrato faster than this, in hertz, is a bleat.
+    const BLEAT_HZ: f32 = 7.0;
+    /// A vibrato is wide past this, in cents (effective: about a semitone each way).
+    const WIDE: f32 = 70.0;
+    /// What trembles without being a vibrato is brought down to this, in cents (effective).
+    const STEADY: f32 = 20.0;
+    /// And never under this share of itself: a voice ironed flat is no longer a voice.
+    const KEPT_LEAST: f32 = 0.4;
+    /// The level of a held note trembles from this, in decibels (effective).
+    const TREMOR_DB: f32 = 1.0;
+
+    /// What the pitch of a held note does around its centre once its slow drift is left out.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Wobble {
+        /// How far, in cents (effective value).
+        pub cents: f32,
+        /// How fast, in hertz, when it is regular.
+        pub rate: f32,
+        /// Whether it comes back the same period after period: a vibrato.
+        pub regular: bool,
+    }
+
+    /// Two moving averages in a row over `2 * half + 1` values.
+    fn smooth(values: &[f32], half: usize) -> Vec<f32> {
+        let once = |values: &[f32]| -> Vec<f32> {
+            (0..values.len())
+                .map(|index| {
+                    let (from, to) = (index.saturating_sub(half), (index + half + 1).min(values.len()));
+                    values[from..to].iter().sum::<f32>() / (to - from) as f32
+                })
+                .collect()
+        };
+        once(&once(values))
+    }
+
+    /// What is left of `values`, `per_second` of them a second, without its slow part and
+    /// without the edges of the note; `None` when the note is too short to tell.
+    fn shaking(values: &[f32], per_second: f32) -> Option<Vec<f32>> {
+        let half = ((DRIFT_WINDOW * per_second / 2.0).round() as usize).max(1);
+        let edge = (EDGE * per_second).round() as usize;
+        if (values.len() as f32) < HELD_NOTE * per_second || values.len() <= 2 * edge + 4 {
+            return None;
+        }
+        let slow = smooth(values, half);
+        Some(
+            (edge..values.len() - edge)
+                .map(|index| values[index] - slow[index])
+                .collect(),
+        )
+    }
+
+    fn effective(values: &[f32]) -> f32 {
+        (values.iter().map(|value| value * value).sum::<f32>() / values.len().max(1) as f32).sqrt()
+    }
+
+    /// Reads the shaking of a note from its pitch, frame by frame, in semitones.
+    pub(super) fn wobble(pitch: &[f32], per_second: f32) -> Option<Wobble> {
+        let moves = shaking(pitch, per_second)?;
+        let energy: f32 = moves.iter().map(|value| value * value).sum();
+        // How much the movement looks like itself one period later, from 3.5 to 10 Hz.
+        let (least, most) = (
+            ((per_second / 10.0) as usize).max(1),
+            ((per_second / 3.5) as usize).min(moves.len() / 2),
+        );
+        let alike: Vec<f32> = (least..=most)
+            .map(|lag| {
+                let same: f32 = (0..moves.len() - lag)
+                    .map(|index| moves[index] * moves[index + lag])
+                    .sum();
+                same / energy.max(1e-9) * moves.len() as f32 / (moves.len() - lag) as f32
+            })
+            .collect();
+        let likeness = alike.iter().copied().fold(0.0f32, f32::max);
+        // The first period that does about as well: two periods later the movement is alike too.
+        let rate = alike
+            .iter()
+            .position(|same| *same >= 0.9 * likeness)
+            .map_or(0.0, |index| per_second / (least + index) as f32);
+        Some(Wobble {
+            cents: effective(&moves) * 100.0,
+            rate,
+            regular: likeness >= REGULAR,
+        })
+    }
+
+    /// The share of its shaking a note keeps at most: all of it for a vibrato that is one, less
+    /// for a bleat, for a vibrato too wide, and for what trembles with no period.
+    pub(super) fn kept(wobble: Wobble) -> f32 {
+        let down_to = |cents: f32, least: f32| (cents / wobble.cents.max(1e-3)).clamp(least, 1.0);
+        match wobble {
+            Wobble {
+                regular: true, rate, ..
+            } if rate > BLEAT_HZ => down_to(STEADY, KEPT_LEAST),
+            Wobble { regular: true, .. } => down_to(WIDE, 0.5),
+            Wobble { regular: false, .. } => down_to(STEADY, KEPT_LEAST),
+        }
+    }
+
+    /// Tunes the voice by `strength` of the way and steadies by `steady` of the way the held
+    /// notes that shake; says what it found of those, when the voice has notes.
+    pub fn tune(audio: &mut Audio, strength: f64, given: Option<u8>, steady: f64) -> (Option<Device>, Option<Shake>) {
         let analysis = analyze_channels(audio.channels.clone(), audio.rate as f32, 0);
         if analysis.notes.is_empty() {
-            return None;
+            return (None, None);
         }
         let scale = match given {
             Some(root) => Scale {
@@ -482,21 +634,45 @@ mod real {
             },
             None => key(&analysis),
         };
+        let per_second = analysis.sample_rate / analysis.hop.max(1) as f32;
+        let mut shake = Shake::default();
         let edits: Vec<NoteEdit> = analysis
             .notes
             .iter()
             .map(|note| {
                 let away = scale.snap(note.pitch) - note.pitch;
-                if away.abs() < IN_TUNE {
-                    NoteEdit::NONE
-                } else {
-                    NoteEdit {
-                        shift: away * strength as f32,
-                        ..NoteEdit::NONE
+                let mut edit = NoteEdit::NONE;
+                if strength > 0.0 && away.abs() >= IN_TUNE {
+                    edit.shift = away * strength as f32;
+                }
+                let (from, to) = (note.start.min(analysis.pitch.len()), note.end.min(analysis.pitch.len()));
+                let pitch: Vec<f32> = analysis.pitch[from..to]
+                    .iter()
+                    .map(|pitch| if pitch.is_nan() { 0.0 } else { pitch - note.pitch })
+                    .collect();
+                if let Some(wobble) = wobble(&pitch, per_second) {
+                    shake.held += 1;
+                    let keep = kept(wobble);
+                    let level: Vec<f32> = analysis.rms[from..to.min(analysis.rms.len())]
+                        .iter()
+                        .map(|level| 20.0 * level.max(1e-6).log10())
+                        .collect();
+                    let tremor = shaking(&level, per_second).is_some_and(|moves| effective(&moves) > TREMOR_DB);
+                    if keep < 1.0 || tremor {
+                        shake.shaky += 1;
+                    }
+                    if steady > 0.0 && keep < 1.0 {
+                        edit.vibrato = 1.0 - steady as f32 * (1.0 - keep);
+                        shake.steadied += 1;
                     }
                 }
+                edit
             })
             .collect();
+        if strength <= 0.0 && steady <= 0.0 {
+            return (None, Some(shake));
+        }
+        let tuned = edits.iter().filter(|edit| edit.shift != 0.0).count();
         let moved = edits.iter().filter(|edit| !edit.is_none()).count();
         if moved > 0 {
             let plan = shift::plan(&analysis, &edits);
@@ -552,19 +728,28 @@ mod real {
             note_levels: analysis.notes.iter().map(|note| note.level).collect(),
         };
         let mut fields = Map::new();
-        fields.insert("take".into(), Value::String(serde_json::to_string(&saved).ok()?));
-        fields.insert("scale".into(), Value::String(serde_json::to_string(&scale).ok()?));
-        Some(Device {
+        fields.insert(
+            "take".into(),
+            Value::String(serde_json::to_string(&saved).unwrap_or_default()),
+        );
+        fields.insert(
+            "scale".into(),
+            Value::String(serde_json::to_string(&scale).unwrap_or_default()),
+        );
+        let device = Device {
             id: "org.r3dlight.tessiture",
             name: "Tessiture",
             preset: preset("org.r3dlight.tessiture", Map::new(), fields, true),
             summary: Summary::Tuned {
                 root: (!scale.is_chromatic()).then_some(scale.root),
                 notes: analysis.notes.len(),
-                moved,
+                moved: tuned,
                 strength,
+                steadied: shake.steadied,
+                steady,
             },
-        })
+        };
+        (Some(device), Some(shake))
     }
 
     /// How long the plate lasts on a voice: two beats, so that the tail has fallen before the
@@ -1007,7 +1192,7 @@ mod real {
                 channels: vec![sung.clone()],
                 rate: RATE,
             };
-            let device = tune(&mut audio, 1.0, None).unwrap();
+            let device = tune(&mut audio, 1.0, None, 0.0).0.unwrap();
             let Summary::Tuned { root, notes, moved, .. } = device.summary else {
                 panic!("a tuner")
             };
@@ -1047,7 +1232,7 @@ mod real {
                 channels: vec![sung.clone(), sung.clone()],
                 rate: RATE,
             };
-            tune(&mut audio, 1.0, None).unwrap();
+            tune(&mut audio, 1.0, None, 0.0).0.unwrap();
             assert_eq!(audio.channels.len(), 2);
             assert_eq!(audio.channels[0], audio.channels[1]);
             assert_eq!(audio.channels[0].len(), sung.len());
@@ -1095,7 +1280,7 @@ mod real {
         fn a_wrong_note_does_not_hide_the_scale_and_is_taken_out_of_it() {
             let mut audio = with_wrong_notes(1);
             assert_eq!(wrong(&audio), 1);
-            let device = tune(&mut audio, 1.0, None).unwrap();
+            let device = tune(&mut audio, 1.0, None, 0.0).0.unwrap();
             let Summary::Tuned { root, .. } = device.summary else {
                 panic!("a tuner")
             };
@@ -1174,10 +1359,51 @@ mod real {
         }
 
         #[test]
+        fn a_vibrato_is_kept_and_a_tremble_is_steadied() {
+            let per_second = 200.0;
+            let wave = |hertz: f32, cents: f32| -> Vec<f32> {
+                (0..300)
+                    .map(|index| cents / 100.0 * (std::f32::consts::TAU * hertz * index as f32 / per_second).sin())
+                    .collect()
+            };
+            // A vibrato of 5.5 Hz, 40 cents each way: regular, and left whole.
+            let vibrato = wobble(&wave(5.5, 40.0), per_second).unwrap();
+            assert!(vibrato.regular && (vibrato.rate - 5.5).abs() < 0.5, "{vibrato:?}");
+            assert!((vibrato.cents - 28.0).abs() < 4.0, "{vibrato:?}");
+            assert_eq!(kept(vibrato), 1.0);
+            // The same at 8.5 Hz is a bleat, and one of 150 cents each way is too wide.
+            let bleat = wobble(&wave(8.5, 60.0), per_second).unwrap();
+            assert!(bleat.regular && bleat.rate > BLEAT_HZ, "{bleat:?}");
+            assert!(kept(bleat) < 0.6 && kept(bleat) >= KEPT_LEAST);
+            let wide = wobble(&wave(5.0, 150.0), per_second).unwrap();
+            assert!(
+                (kept(wide) - WIDE / wide.cents).abs() < 1e-3 && kept(wide) >= 0.5,
+                "{wide:?}"
+            );
+            // What trembles with no period is brought down, never flat.
+            let mut seed = 7u32;
+            let mut noise = move || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            };
+            let rough: Vec<f32> = (0..300).map(|_| noise()).collect();
+            let trembling = wobble(
+                &smooth(&rough, 3).iter().map(|value| value * 4.0).collect::<Vec<_>>(),
+                per_second,
+            )
+            .unwrap();
+            assert!(!trembling.regular && trembling.cents > STEADY, "{trembling:?}");
+            assert!(kept(trembling) < 1.0 && kept(trembling) >= KEPT_LEAST);
+            // A steady note keeps all of the little it has, and a short one is not judged.
+            assert_eq!(kept(wobble(&wave(5.5, 5.0), per_second).unwrap()), 1.0);
+            assert!(wobble(&wave(5.5, 40.0)[..40], per_second).is_none());
+        }
+
+        #[test]
         fn the_scale_given_is_used_whatever_is_sung() {
             // Too many wrong notes for the scale to be read: every semitone, and they stay.
             let mut audio = with_wrong_notes(4);
-            let device = tune(&mut audio, 1.0, None).unwrap();
+            let device = tune(&mut audio, 1.0, None, 0.0).0.unwrap();
             let Summary::Tuned { root, .. } = device.summary else {
                 panic!("a tuner")
             };
@@ -1185,7 +1411,7 @@ mod real {
             assert_eq!(wrong(&audio), 4);
             // Told the scale, the same notes leave it.
             let mut audio = with_wrong_notes(4);
-            let device = tune(&mut audio, 1.0, Some(0)).unwrap();
+            let device = tune(&mut audio, 1.0, Some(0), 0.0).0.unwrap();
             let Summary::Tuned { root, .. } = device.summary else {
                 panic!("a tuner")
             };

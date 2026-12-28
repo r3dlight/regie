@@ -2468,6 +2468,12 @@ impl App {
                                 let text = format!("{} {}", track.takes.len(), lang.pick("prises", "takes"));
                                 chip(ui, &text, ACCENT, false).on_hover_text(said);
                             }
+                            if let Some(said) = report::shake(lang, track) {
+                                let shake = track.shake.unwrap_or_default();
+                                let text =
+                                    format!("{} {}", shake.shaky, lang.pick("notes tremblantes", "shaking notes"));
+                                chip(ui, &text, WARN, false).on_hover_text(said);
+                            }
                             if let Some(said) = report::breaths(lang, track) {
                                 let text = format!("{} {}", track.breaths.len(), lang.pick("respirations", "breaths"));
                                 chip(ui, &text, ACCENT, false).on_hover_text(said);
@@ -3100,6 +3106,46 @@ impl App {
                 (0.0, 0.4),
                 0.01,
                 percent,
+            );
+            changed |= slide(
+                ui,
+                lang,
+                lang.pick("Stabiliser le tremblement", "Steady the shaking"),
+                &Help::new(
+                    lang,
+                    (
+                        "Sur les notes tenues, réduit dans Tessiture ce qui tremble sans être un vibrato : le chevrotement rapide, le vibrato trop large, la hauteur qui flotte. Un vibrato régulier de 4 à 7 Hz n'est pas touché, et une note garde toujours au moins 40 % de son mouvement.",
+                        "On held notes, brings down in Tessiture what shakes without being a vibrato: the fast bleat, the vibrato too wide, the pitch that wavers. A regular vibrato of 4 to 7 Hz is left alone, and a note always keeps at least 40 % of its movement.",
+                    ),
+                    (
+                        "Une voix chevrotante ou fragile paraît moins sûre d'elle. 50 % la raffermit sans qu'on entende la correction ; 100 % va au bout de ce que la règle permet. La piste dit combien de notes tremblent ; chaque note se reprend dans Tessiture, réglage « Vibrato ».",
+                        "A quavering or fragile voice sounds less sure of itself. 50 % firms it up without the correction being heard; 100 % goes as far as the rule allows. The track says how many notes shake; each note can be set again in Tessiture, \"Vibrato\" control.",
+                    ),
+                ),
+                &mut self.options.steady,
+                (0.0, 1.0),
+                0.05,
+                percent,
+            );
+            changed |= slide(
+                ui,
+                lang,
+                lang.pick("Chaleur si fragile", "Warmth if fragile"),
+                &Help::new(
+                    lang,
+                    (
+                        "Le plus qu'une voix dont les notes tremblent reçoit à 220 Hz, par demi-décibels. La dose suit la part de notes tremblantes : rien si la voix est stable, tout à partir de 40 % de notes tremblantes.",
+                        "The most a voice whose notes shake is given at 220 Hz, by half decibels. The dose follows the share of shaking notes: nothing if the voice is steady, all of it from 40 % of shaking notes.",
+                    ),
+                    (
+                        "Un peu de corps dans le bas-médium donne de l'assise à une voix mince ou tremblante. C'est une bande d'égaliseur ordinaire, visible sur la piste et modifiable dans Bitwig. À 0, la voix n'est pas réchauffée.",
+                        "A little body in the low mids gives footing to a thin or shaky voice. It is an ordinary equaliser band, shown on the track and yours to change in Bitwig. At 0, the voice is not warmed.",
+                    ),
+                ),
+                &mut self.options.warmth,
+                (0.0, 3.0),
+                0.5,
+                |value| format!("+{} dB", lang.plain(value)),
             );
             changed |= slide(
                 ui,

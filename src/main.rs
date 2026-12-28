@@ -48,6 +48,8 @@ Options
       --voice <style>     traitement des voix : naturel (par défaut), moderne, vintage, intime, parle
       --amount <%>        dose de ce traitement (100 par défaut, de 0 à 150)
       --tune <%>          part du chemin que les notes font vers leur gamme (50 par défaut, 0 : aucun)
+      --steady <%>        stabilise les notes tenues qui tremblent, le vrai vibrato gardé (50 par défaut)
+      --warmth <dB>       le plus qu'une voix tremblante est réchauffée, à 220 Hz (1,5 par défaut, 0 à 3)
       --key <note>        gamme majeure des voix, par sa tonique : mi, fa#, sib… (un morceau mineur se
                           donne par son relatif majeur) ; par défaut, lue dans ce qui est chanté
       --no-plugins        ni Tessiture, ni Épure, ni Relief sur les pistes
@@ -110,6 +112,8 @@ Options
                           spoken
       --amount <%>        how much of that treatment (100 by default, from 0 to 150)
       --tune <%>          share of the way the notes go to their scale (50 by default, 0 for none)
+      --steady <%>        steadies the held notes that shake, true vibrato kept (50 by default)
+      --warmth <dB>       the most a shaky voice is warmed, at 220 Hz (1.5 by default, 0 to 3)
       --key <note>        major scale of the vocals, by its tonic: E, F#, Bb… (a minor song is given
                           by its relative major); by default, read from what is sung
       --no-plugins        no Tessiture, Épure or Relief on the tracks
@@ -227,6 +231,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
                         .to_string());
                 }
             }
+            "--warmth" => {
+                parsed.options.warmth = number(arg, value(arg)?)?;
+                if !(0.0..=3.0).contains(&parsed.options.warmth) {
+                    return Err(lang
+                        .pick("--warmth : entre 0 et 3 dB", "--warmth: between 0 and 3 dB")
+                        .to_string());
+                }
+            }
             "--breaths" => {
                 parsed.options.breaths = number(arg, value(arg)?)?;
                 if !(0.0..=24.0).contains(&parsed.options.breaths) {
@@ -323,12 +335,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     )
                 })?);
             }
-            "--align" | "--amount" | "--tune" | "--ride-depth" | "--tight" | "--plate" => {
+            "--align" | "--amount" | "--tune" | "--ride-depth" | "--tight" | "--plate" | "--steady" => {
                 let share = number(arg, value(arg)?)? / 100.0;
                 let (slot, most, least) = match arg.as_str() {
                     "--align" => (&mut parsed.align, 1.0, 0.0),
                     "--amount" => (&mut parsed.options.amount, regie::chain::MOST, 0.0),
                     "--tune" => (&mut parsed.options.tune, 1.0, 0.0),
+                    "--steady" => (&mut parsed.options.steady, 1.0, 0.0),
                     "--tight" => (&mut parsed.options.tight, 1.0, 0.0),
                     "--plate" => (&mut parsed.options.plate, 0.5, 0.0),
                     _ => (&mut parsed.options.ride_depth, 2.0, 0.5),

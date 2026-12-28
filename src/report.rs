@@ -484,14 +484,25 @@ pub fn device(lang: Lang, device: &Device) -> String {
             notes,
             moved,
             strength,
+            steadied,
+            steady,
         } => format!(
-            "Tessiture : {}, {notes} notes, {moved} {} {}",
+            "Tessiture : {}, {notes} notes, {moved} {} {}{}",
             match root {
                 Some(root) => scale(lang, *root),
                 None => lang.pick("tous les demi-tons", "every semitone").to_string(),
             },
             lang.pick("ramenées vers leur note à", "brought towards their note by"),
-            percent(*strength)
+            percent(*strength),
+            if *steadied > 0 {
+                format!(
+                    ", {steadied} {} {}",
+                    lang.pick("notes tremblantes stabilisées à", "shaking notes steadied by"),
+                    percent(*steady)
+                )
+            } else {
+                String::new()
+            }
         ),
         Summary::Cleaned {
             noise_db,
@@ -596,6 +607,39 @@ pub fn breaths(lang: Lang, track: &Track) -> Option<String> {
     })
 }
 
+/// What was found of a voice that shakes, and what was done about it.
+pub fn shake(lang: Lang, track: &Track) -> Option<String> {
+    let shake = track.shake.filter(|shake| shake.shaky > 0)?;
+    let mut said = format!(
+        "{} {} {} {} {}",
+        lang.pick("Voix tremblante :", "Shaky voice:"),
+        shake.shaky,
+        lang.pick("notes tenues sur", "held notes out of"),
+        shake.held,
+        lang.pick("tremblent (hauteur ou volume)", "shake (pitch or level)"),
+    );
+    if shake.steadied > 0 {
+        said.push_str(&format!(
+            " ; {} {}",
+            shake.steadied,
+            lang.pick(
+                "stabilisées en hauteur, leur vibrato gardé",
+                "steadied in pitch, their vibrato kept"
+            )
+        ));
+    }
+    if shake.warmth_db > 0.0 {
+        said.push_str(&format!(
+            " ; {} {} dB {} {}",
+            lang.pick("réchauffée de", "warmed by"),
+            lang.signed(shake.warmth_db),
+            lang.pick("à", "at"),
+            hertz(crate::chain::WARM_HZ)
+        ));
+    }
+    Some(said)
+}
+
 /// Minutes, seconds and tenths.
 fn clock(seconds: f64) -> String {
     format!("{}:{:04.1}", (seconds / 60.0) as u32, seconds % 60.0)
@@ -648,6 +692,7 @@ pub fn treatment(lang: Lang, track: &Track) -> Vec<String> {
     let mut lines: Vec<String> = timing(lang, track).into_iter().collect();
     lines.extend(takes(lang, track));
     lines.extend(breaths(lang, track));
+    lines.extend(shake(lang, track));
     lines.extend(track.devices.iter().map(|plugin| device(lang, plugin)));
     lines
 }

@@ -313,6 +313,23 @@ cargo run --release -- --demo /tmp/trial && cargo run --release -- /tmp/trial
 `src/zip.rs` the project file; `src/report.rs` the report in both languages; `src/demo.rs` the
 synthetic song.
 
+## A shaky or fragile voice
+
+On every held note (0.35 s at least), Régie reads what the pitch does around its centre, the slow
+drift left out, and tells apart:
+
+- a regular **vibrato** of 4 to 7 Hz, up to a semitone each way: left as it is;
+- a **bleat** (regular but faster than 7 Hz), a vibrato **too wide**, or a pitch that **wavers**
+  with no period: brought down in Tessiture, by its per-note "Vibrato" control. A note always
+  keeps at least 40 % of its movement;
+- a **level** that shakes by more than 1 dB on the note: counted, not corrected.
+
+`--steady` ("Steady the shaking", 50 % by default) is the share of that reduction that is made.
+`--warmth` ("Warmth if fragile", 1.5 dB by default, 3 at most) is the most the voice is given at
+220 Hz: the dose follows the share of shaking notes, nothing for a steady voice, all of it from
+40 %. The track and the report say how many notes shake and what was done. The thresholds are
+choices, not standards; the slow drift of a note is left alone.
+
 ## Reference song
 
 Régie can hold the mix against a song whose sound you like. It measures four things of it: how

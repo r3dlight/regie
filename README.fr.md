@@ -334,6 +334,23 @@ cargo run --release -- --demo /tmp/essai && cargo run --release -- /tmp/essai
 `src/zip.rs` le fichier de projet ; `src/report.rs` le rapport dans les deux langues ;
 `src/demo.rs` le morceau synthétique.
 
+## Voix tremblante ou fragile
+
+Sur chaque note tenue (0,35 s au moins), Régie lit ce que fait la hauteur autour de son centre,
+la dérive lente mise à part, et distingue :
+
+- un **vibrato** régulier de 4 à 7 Hz, jusqu'à un demi-ton de part et d'autre : laissé tel quel ;
+- un **chevrotement** (régulier mais plus rapide que 7 Hz), un vibrato **trop large**, ou une
+  hauteur qui **flotte** sans période : réduits dans Tessiture, par son réglage « Vibrato » note
+  par note. Une note garde toujours au moins 40 % de son mouvement ;
+- un **volume** qui tremble de plus de 1 dB sur la note : compté, pas corrigé.
+
+`--steady` (« Stabiliser le tremblement », 50 % par défaut) dit quelle part de cette réduction est
+faite. `--warmth` (« Chaleur si fragile », 1,5 dB par défaut, 3 au plus) est le plus que la voix
+reçoit à 220 Hz : la dose suit la part de notes tremblantes, rien pour une voix stable, tout à
+partir de 40 %. La piste et le rapport disent combien de notes tremblent et ce qui a été fait.
+Les seuils sont des choix, pas des normes ; la dérive lente d'une note n'est pas touchée.
+
 ## Morceau de référence
 
 Régie peut tenir le mix contre un morceau dont vous aimez le son. Il en mesure quatre choses :
