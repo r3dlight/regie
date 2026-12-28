@@ -4,7 +4,7 @@ use regie::mix::{self, Options, Ride, Source};
 use regie::output;
 use regie::report::{self, Lang};
 use regie::roles::{self, Role};
-use regie::session::{self, Session, Standing, Why};
+use regie::session::{self, Session};
 use regie::wav;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -328,33 +328,14 @@ fn source(args: &Args, name: String, path: PathBuf) -> Source {
 /// Mixes again, from scratch, a project saved by a host as a DAWproject file.
 fn run_project(args: &Args, project: &Path) -> Result<(), String> {
     let lang = args.lang;
-    let shown = project.display();
-    let mut session = Session::open(project).map_err(|error| match error {
-        session::Error::File(error) => format!("{shown} : {error}"),
-        session::Error::Project(what) => format!(
-            "{shown} : {} ({what})",
-            lang.pick("ce n'est pas un fichier DAWproject", "not a DAWproject file")
-        ),
-        session::Error::InSeconds => format!(
-            "{shown} : {}",
-            lang.pick(
-                "son arrangement est compté en secondes, ce qui n'est pas lu",
-                "its arrangement is counted in seconds, which is not read"
-            )
-        ),
-    })?;
-    let name = project
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let title = format!("{name} {}", lang.pick("mix Régie", "Régie mix"));
-    let out = args.out.clone().unwrap_or_else(|| project.with_file_name(&title));
+    let mut session = Session::open(project).map_err(|error| error.text(project, lang))?;
     // Nothing that is there is written over: the mix goes to a folder of its own.
-    let written = out.join(format!("{title}.dawproject"));
-    if written.exists() {
+    let (title, free) = session::mix_place(project, lang);
+    let out = args.out.clone().unwrap_or(free);
+    if out.join(format!("{title}.dawproject")).exists() {
         return Err(format!(
             "{} : {}",
-            written.display(),
+            out.join(format!("{title}.dawproject")).display(),
             lang.pick(
                 "ce projet existe déjà ; donnez un autre dossier avec -o",
                 "this project is already there; give another folder with -o"
@@ -369,52 +350,7 @@ fn run_project(args: &Args, project: &Path) -> Result<(), String> {
         .collect();
     // The tempo is that of the project, so the vocals can be put in time against it.
     let bpm = if args.bpm_given { args.bpm } else { session.bpm };
-    let mut notes = format!("\n{}\n", lang.pick("Pistes du projet", "Tracks of the project"));
-    for entry in &session.entries {
-        let what = match &entry.standing {
-            Standing::Mixed => lang.pick("mixée de zéro", "mixed from scratch").to_string(),
-            Standing::Muted => lang
-                .pick("muette, laissée telle quelle", "muted, left as it is")
-                .to_string(),
-            Standing::Bounced => lang
-                .pick(
-                    "notes dont le son est sur la piste « ^ » du même nom : rendue muette",
-                    "notes whose sound is on the \"^\" track of the same name: muted",
-                )
-                .to_string(),
-            Standing::Notes => lang
-                .pick(
-                    "notes, que Régie n'entend pas : laissée telle quelle",
-                    "notes, which Régie cannot hear: left as it is",
-                )
-                .to_string(),
-            Standing::Empty => lang
-                .pick("vide, laissée telle quelle", "empty, left as it is")
-                .to_string(),
-            Standing::Unread(why) => format!(
-                "{} : {}",
-                lang.pick("laissée telle quelle", "left as it is"),
-                match why {
-                    Why::Stretched => lang
-                        .pick("son étiré par l'hôte", "sound stretched by the host")
-                        .to_string(),
-                    Why::Looped => lang.pick("clip en boucle", "looped clip").to_string(),
-                    Why::Rates => lang
-                        .pick(
-                            "fichiers de fréquences d'échantillonnage différentes",
-                            "files at different sample rates"
-                        )
-                        .to_string(),
-                    Why::File(file) => format!("{file} {}", lang.pick("illisible", "cannot be read")),
-                }
-            ),
-        };
-        notes.push_str(&format!("  {} : {what}\n", entry.name));
-    }
-    notes.push_str(lang.pick(
-        "  Master : ses appareils sont gardés, éteints.\n",
-        "  Master: its devices are kept, switched off.\n",
-    ));
+    let notes = session.notes(lang);
     if sources.is_empty() {
         return Err(format!(
             "{}{notes}",
@@ -436,13 +372,10 @@ fn run_project(args: &Args, project: &Path) -> Result<(), String> {
         ..args.options
     };
     let mix = mix::mix(&sources, &options).map_err(|error| report::mix_error(lang, &error))?;
-    session
-        .write(&mix, bpm, &written)
-        .map_err(|error| format!("{} : {error}", written.display()))?;
-    let beside = output::write_beside(&mix, &out, bpm, lang, &notes)?;
+    let written = session.write_all(&mix, bpm, &out, &title, lang)?;
     print!("{}{notes}", report::text(lang, &mix, bpm));
     println!("\n{}", lang.pick("Écrit dans", "Written to"));
-    for path in std::iter::once(written).chain(beside) {
+    for path in written {
         println!("  {}", path.display());
     }
     Ok(())

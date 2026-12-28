@@ -11,6 +11,7 @@
 use crate::dawproject::{self, Ids};
 use crate::mix::Mix;
 use crate::output;
+use crate::report::Lang;
 use crate::wav::{self, Audio};
 use crate::xml::{self, Element};
 use crate::zip::{Archive, Zip};
@@ -28,6 +29,99 @@ pub enum Error {
     Project(String),
     /// Its arrangement is counted in seconds, which this reader does not take.
     InSeconds,
+}
+
+impl Error {
+    /// The error in words, for the project at `path`.
+    pub fn text(&self, path: &Path, lang: Lang) -> String {
+        let shown = path.display();
+        match self {
+            Error::File(error) => format!("{shown} : {error}"),
+            Error::Project(what) => format!(
+                "{shown} : {} ({what})",
+                lang.pick("ce n'est pas un fichier DAWproject", "not a DAWproject file")
+            ),
+            Error::InSeconds => format!(
+                "{shown} : {}",
+                lang.pick(
+                    "son arrangement est compté en secondes, ce qui n'est pas lu",
+                    "its arrangement is counted in seconds, which is not read"
+                )
+            ),
+        }
+    }
+}
+
+/// What a folder given in place of stems holds for this reader.
+#[derive(Debug, PartialEq)]
+pub enum Held {
+    /// A DAWproject file: the one saved last, if there are several.
+    Project(PathBuf),
+    /// Only the host's own project file, which is not read: it has to be exported first.
+    Host(PathBuf),
+    Nothing,
+}
+
+fn has_extension(path: &Path, wanted: &str) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
+}
+
+/// Whether `path` is named as a DAWproject file.
+pub fn is_project(path: &Path) -> bool {
+    path.is_file() && has_extension(path, "dawproject")
+}
+
+/// Looks directly inside `folder` for a project to mix again.
+pub fn held(folder: &Path) -> Held {
+    let files: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map(|inside| {
+            inside
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let saved = |path: &PathBuf| path.metadata().and_then(|data| data.modified()).ok();
+    let last = |extension: &str| {
+        files
+            .iter()
+            .filter(|path| path.is_file() && has_extension(path, extension))
+            .max_by_key(|path| (saved(path), (*path).clone()))
+            .cloned()
+    };
+    match (last("dawproject"), last("bwproject")) {
+        (Some(project), _) => Held::Project(project),
+        (None, Some(host)) => Held::Host(host),
+        (None, None) => Held::Nothing,
+    }
+}
+
+/// The project of the host that sits beside `project` and was saved after it, if any: the
+/// export is then older than what the host shows.
+pub fn newer_beside(project: &Path) -> Option<PathBuf> {
+    let saved = |path: &Path| path.metadata().and_then(|data| data.modified()).ok();
+    let exported = saved(project)?;
+    std::fs::read_dir(project.parent()?)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| has_extension(path, "bwproject") && saved(path).is_some_and(|host| host > exported))
+}
+
+/// The name and the folder a mix of `project` is written under: beside the project, and never
+/// where a mix already is.
+pub fn mix_place(project: &Path, lang: Lang) -> (String, PathBuf) {
+    let name = project
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let title = format!("{name} {}", lang.pick("mix Régie", "Régie mix"));
+    let mut folder = project.with_file_name(&title);
+    let mut number = 2;
+    while folder.exists() {
+        folder = project.with_file_name(format!("{title} {number}"));
+        number += 1;
+    }
+    (title, folder)
 }
 
 /// Why the sound of a track could not be laid flat.
@@ -59,6 +153,50 @@ pub enum Standing {
     Empty,
     /// Left as it is, for this reason.
     Unread(Why),
+}
+
+impl Standing {
+    /// What became of the track, in words.
+    pub fn text(&self, lang: Lang) -> String {
+        match self {
+            Standing::Mixed => lang.pick("mixée de zéro", "mixed from scratch").to_string(),
+            Standing::Muted => lang
+                .pick("muette, laissée telle quelle", "muted, left as it is")
+                .to_string(),
+            Standing::Bounced => lang
+                .pick(
+                    "notes dont le son est sur la piste « ^ » du même nom : rendue muette",
+                    "notes whose sound is on the \"^\" track of the same name: muted",
+                )
+                .to_string(),
+            Standing::Notes => lang
+                .pick(
+                    "notes, que Régie n'entend pas : laissée telle quelle",
+                    "notes, which Régie cannot hear: left as it is",
+                )
+                .to_string(),
+            Standing::Empty => lang
+                .pick("vide, laissée telle quelle", "empty, left as it is")
+                .to_string(),
+            Standing::Unread(why) => format!(
+                "{} : {}",
+                lang.pick("laissée telle quelle", "left as it is"),
+                match why {
+                    Why::Stretched => lang
+                        .pick("son étiré par l'hôte", "sound stretched by the host")
+                        .to_string(),
+                    Why::Looped => lang.pick("clip en boucle", "looped clip").to_string(),
+                    Why::Rates => lang
+                        .pick(
+                            "fichiers de fréquences d'échantillonnage différentes",
+                            "files at different sample rates"
+                        )
+                        .to_string(),
+                    Why::File(file) => format!("{file} {}", lang.pick("illisible", "cannot be read")),
+                }
+            ),
+        }
+    }
 }
 
 /// A track of the project.
@@ -323,6 +461,48 @@ impl Session {
             entries,
             sounds,
         })
+    }
+
+    /// What became of each track of the project, a line a track, for the report.
+    pub fn notes(&self, lang: Lang) -> String {
+        let mut notes = format!("\n{}\n", lang.pick("Pistes du projet", "Tracks of the project"));
+        for entry in &self.entries {
+            notes.push_str(&format!("  {} : {}\n", entry.name, entry.standing.text(lang)));
+        }
+        notes.push_str(lang.pick(
+            "  Master : ses appareils sont gardés, éteints.\n",
+            "  Master: its devices are kept, switched off.\n",
+        ));
+        notes
+    }
+
+    /// Writes the project with the mix in it as `<title>.dawproject` in `folder`, with the mix
+    /// before and after and the report beside it, and returns their paths in that order. Nothing
+    /// that is there is written over.
+    pub fn write_all(
+        &self,
+        mix: &Mix,
+        bpm: f64,
+        folder: &Path,
+        title: &str,
+        lang: Lang,
+    ) -> Result<Vec<PathBuf>, String> {
+        let written = folder.join(format!("{title}.dawproject"));
+        if written.exists() {
+            return Err(format!(
+                "{} : {}",
+                written.display(),
+                lang.pick(
+                    "ce projet existe déjà ; choisissez un autre dossier",
+                    "this project is already there; choose another folder"
+                )
+            ));
+        }
+        std::fs::create_dir_all(folder).map_err(|error| format!("{} : {error}", folder.display()))?;
+        self.write(mix, bpm, &written)
+            .map_err(|error| format!("{} : {error}", written.display()))?;
+        let beside = output::write_beside(mix, folder, bpm, lang, &self.notes(lang))?;
+        Ok(std::iter::once(written).chain(beside).collect())
     }
 
     /// Writes the sound of each mixed track into `folder`, one file a track, and notes where.
@@ -623,6 +803,41 @@ mod tests {
     use crate::roles::Role;
 
     const RATE: u32 = 48_000;
+
+    /// An empty folder of its own for a test, under the temporary folder.
+    fn scratch(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("regie-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn the_folder_of_a_host_project_gives_its_export_or_says_it_is_missing() {
+        let folder = scratch("held");
+        assert_eq!(held(&folder), Held::Nothing);
+        std::fs::create_dir_all(folder.join("recordings")).unwrap();
+        std::fs::write(folder.join("recordings/take.wav"), b"").unwrap();
+        std::fs::write(folder.join("song.bwproject"), b"").unwrap();
+        assert_eq!(held(&folder), Held::Host(folder.join("song.bwproject")));
+        std::fs::write(folder.join("song.dawproject"), b"").unwrap();
+        assert_eq!(held(&folder), Held::Project(folder.join("song.dawproject")));
+        assert!(is_project(&folder.join("song.dawproject")));
+        assert!(!is_project(&folder.join("song.bwproject")));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_mix_never_goes_where_one_already_is() {
+        let folder = scratch("place");
+        let project = folder.join("song.dawproject");
+        let (title, first) = mix_place(&project, Lang::En);
+        assert_eq!(title, "song Régie mix");
+        assert_eq!(first, folder.join("song Régie mix"));
+        std::fs::create_dir_all(&first).unwrap();
+        assert_eq!(mix_place(&project, Lang::En).1, folder.join("song Régie mix 2"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     /// A note that swells and dies away twice a second, so that it has a level to follow.
     fn tone(frequency: f64, seconds: f64, level: f64) -> Audio {

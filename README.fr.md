@@ -245,7 +245,11 @@ fichier de voix.
 ## Remixer un projet enregistré
 
 `regie --project morceau.dawproject` prend un projet exporté par l'hôte (dans Bitwig Studio :
-Fichier › Exporter, DAWproject) et le remixe de zéro, au tempo du projet :
+File › Export Project…, DAWproject) et le remixe de zéro, au tempo du projet. Dans la fenêtre,
+ouvrez ou déposez le fichier `.dawproject`, ou le dossier où il se trouve : le dossier d'un projet
+Bitwig convient dès que l'export y est enregistré. Le fichier `.bwproject` de Bitwig, lui, n'est
+pas lu, et les enregistrements du sous-dossier `recordings` ne sont pas des pistes à mixer : ce
+sont des prises brutes, sans leur place dans le morceau.
 
 - **Les pistes actives qui contiennent du son** sont mises à plat, un fichier chacune depuis le
   début du morceau, et mixées. Leurs appareils, leur fader, leur panoramique et leur automation

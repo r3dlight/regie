@@ -12,6 +12,7 @@ use regie::dawproject::Band;
 use regie::mix::{self, Mix, MixError, Options, Ride, Source, Track};
 use regie::report::{self, Lang};
 use regie::roles::{self, Reading, Role};
+use regie::session::{self, Held, Session, Standing};
 use regie::{demo, output, wav};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -96,6 +97,19 @@ fn overview(mix: &Mix, after: bool) -> Vec<f32> {
         .collect()
 }
 
+/// A project of the host, opened to be mixed again from scratch.
+struct Opened {
+    path: PathBuf,
+    session: Arc<Session>,
+    /// Where its tracks were laid flat, for the time it is open.
+    stems: PathBuf,
+    /// The name of the mix and the folder it goes to unless another is chosen.
+    title: String,
+    out: PathBuf,
+    /// The project of the host beside it, if saved after the export.
+    stale: Option<PathBuf>,
+}
+
 /// What a finished job of the worker hands back.
 type Finished<T> = Receiver<T>;
 
@@ -121,6 +135,11 @@ struct App {
     picking_folder: Option<Finished<Option<PathBuf>>>,
     writing: Option<Finished<Result<Vec<PathBuf>, String>>>,
     written: Option<Result<PathBuf, String>>,
+    /// The project the tracks come from, when they are not stems.
+    project: Option<Opened>,
+    opening: Option<(PathBuf, Finished<Result<Opened, String>>)>,
+    /// Projects opened since the window came up, to give each a folder of its own for its stems.
+    opened: u32,
 }
 
 impl App {
@@ -144,6 +163,9 @@ impl App {
             picking_folder: None,
             writing: None,
             written: None,
+            project: None,
+            opening: None,
+            opened: 0,
         };
         if std::env::var("REGIE_DEMO").is_ok_and(|value| value == "1") {
             app.load_demo(&context.egui_ctx);
@@ -157,9 +179,143 @@ impl App {
         self.lang.pick(fr, en)
     }
 
+    /// Forgets the project that was open, and the stems laid flat for it.
+    fn close(&mut self) {
+        self.opening = None;
+        if let Some(project) = self.project.take() {
+            let _ = std::fs::remove_dir_all(&project.stems);
+            self.sources.clear();
+            self.folder = None;
+        }
+    }
+
+    /// Reads a project of the host, away from the window: its tracks are laid flat first.
+    fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.close();
+        self.sources.clear();
+        self.folder = None;
+        self.changed(ctx);
+        self.opened += 1;
+        let stems = std::env::temp_dir().join(format!("regie-{}-{}", std::process::id(), self.opened));
+        let (sender, receiver) = channel();
+        let (lang, ctx, project) = (self.lang, ctx.clone(), path.clone());
+        std::thread::spawn(move || {
+            let read = || {
+                let mut session = Session::open(&project).map_err(|error| error.text(&project, lang))?;
+                session.write_stems(&stems)?;
+                let (title, out) = session::mix_place(&project, lang);
+                Ok(Opened {
+                    stale: session::newer_beside(&project),
+                    path: project.clone(),
+                    session: Arc::new(session),
+                    stems: stems.clone(),
+                    title,
+                    out,
+                })
+            };
+            let result: Result<Opened, String> = read();
+            if result.is_err() {
+                let _ = std::fs::remove_dir_all(&stems);
+            }
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.opening = Some((path, receiver));
+    }
+
+    /// The tracks of the project just read take the place of what was there.
+    fn opened(&mut self, ctx: &egui::Context, project: Opened) {
+        let session = &project.session;
+        self.sources = session
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let (role, reading) = roles::read(&entry.name);
+                Some(Source {
+                    name: entry.name.clone(),
+                    path: entry.stem.clone()?,
+                    role,
+                    near: reading == Reading::Near,
+                    pan: None,
+                })
+            })
+            .collect();
+        self.bpm = session.bpm;
+        if self.sources.is_empty() {
+            self.error = Some(format!(
+                "{} : {}{}",
+                project.path.display(),
+                self.t(
+                    "aucune piste active de ce projet ne contient de son.",
+                    "no active track of this project holds sound."
+                ),
+                session.notes(self.lang).trim_end()
+            ));
+            let _ = std::fs::remove_dir_all(&project.stems);
+            return;
+        }
+        self.project = Some(project);
+        self.changed(ctx);
+    }
+
+    /// The project among what was given, if there is one, or why what is there cannot be read.
+    fn project_among(&self, inputs: &[PathBuf]) -> Option<Result<PathBuf, String>> {
+        if let Some(project) = inputs.iter().find(|input| session::is_project(input)) {
+            return Some(Ok(project.clone()));
+        }
+        let stems = wav::find(inputs).is_ok_and(|files| !files.is_empty());
+        if stems {
+            return None;
+        }
+        let mut host = None;
+        for folder in inputs.iter().filter(|input| input.is_dir()) {
+            match session::held(folder) {
+                Held::Project(project) => return Some(Ok(project)),
+                Held::Host(path) => host = Some(path),
+                Held::Nothing => {}
+            }
+        }
+        let host = host.or_else(|| {
+            inputs
+                .iter()
+                .find(|input| input.extension().is_some_and(|extension| extension == "bwproject"))
+                .cloned()
+        })?;
+        let name = host.file_name().unwrap_or_default().to_string_lossy();
+        Some(Err(match self.lang {
+            Lang::Fr => format!(
+                "Régie ne lit pas « {name} », le format propre à Bitwig Studio. Dans Bitwig, ouvrez le projet puis File › Export Project…, format DAWproject, et enregistrez le fichier dans le dossier du projet. Rouvrez ensuite ce dossier ici."
+            ),
+            Lang::En => format!(
+                "Régie does not read \"{name}\", the format of Bitwig Studio itself. In Bitwig, open the project, then File › Export Project…, format DAWproject, and save the file in the folder of the project. Then open that folder here again."
+            ),
+        }))
+    }
+
     /// Adds stems: files, and the WAV files directly inside folders. Those already there are
-    /// left alone.
+    /// left alone. A project of the host, or the folder it is in, is opened instead.
     fn add(&mut self, ctx: &egui::Context, inputs: &[PathBuf]) {
+        match self.project_among(inputs) {
+            Some(Ok(project)) => return self.open(ctx, project),
+            Some(Err(why)) => {
+                self.error = Some(why);
+                return;
+            }
+            None => {}
+        }
+        let inputs: Vec<PathBuf> = inputs
+            .iter()
+            .filter(|input| input.extension().is_none_or(|extension| extension != "bwproject"))
+            .cloned()
+            .collect();
+        let inputs = &inputs[..];
+        if self.project.is_some() || self.opening.is_some() {
+            // Stems do not go into a project: they take its place.
+            if !wav::find(inputs).is_ok_and(|files| !files.is_empty()) {
+                return;
+            }
+            self.close();
+        }
         let files = match wav::find(inputs) {
             Ok(files) => files,
             Err(error) => {
@@ -202,6 +358,7 @@ impl App {
         let folder = std::env::temp_dir().join("regie-essai");
         match demo::write(&folder, 48.0) {
             Ok(()) => {
+                self.close();
                 self.sources.clear();
                 self.bpm = demo::BPM;
                 self.add(ctx, &[folder]);
@@ -265,6 +422,13 @@ impl App {
                 }
             }
         }
+        if let Some(result) = self.opening.as_ref().and_then(|(_, receiver)| receiver.try_recv().ok()) {
+            self.opening = None;
+            match result {
+                Ok(project) => self.opened(ctx, project),
+                Err(error) => self.error = Some(error),
+            }
+        }
         if let Some(paths) = self.picking.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
             self.picking = None;
             if !paths.is_empty() {
@@ -284,6 +448,10 @@ impl App {
         }
         if let Some(result) = self.writing.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
             self.writing = None;
+            if let (Ok(_), Some(project)) = (&result, &mut self.project) {
+                // The next mix of this project goes beside this one, not over it.
+                project.out = session::mix_place(&project.path, self.lang).1;
+            }
             self.written = Some(result.map(|paths| paths[0].parent().map(Path::to_path_buf).unwrap_or_default()));
         }
     }
@@ -292,13 +460,15 @@ impl App {
     fn pick(&mut self, ctx: &egui::Context, folders: bool) {
         let (sender, receiver) = channel();
         let ctx = ctx.clone();
-        let filter = self.t("Fichiers WAV", "WAV files");
+        let filter = self.t("Pistes WAV ou projet DAWproject", "WAV stems or DAWproject file");
         std::thread::spawn(move || {
             let dialog = rfd::FileDialog::new();
             let picked = if folders {
                 dialog.pick_folder().map(|folder| vec![folder])
             } else {
-                dialog.add_filter(filter, &["wav", "WAV", "wave"]).pick_files()
+                dialog
+                    .add_filter(filter, &["wav", "WAV", "wave", "dawproject"])
+                    .pick_files()
             };
             let _ = sender.send(picked.unwrap_or_default());
             ctx.request_repaint();
@@ -309,6 +479,7 @@ impl App {
     fn out_folder(&self) -> Option<PathBuf> {
         self.folder
             .clone()
+            .or_else(|| self.project.as_ref().map(|project| project.out.clone()))
             .or_else(|| self.sources.first().map(|source| output::default_folder(&source.path)))
     }
 
@@ -317,6 +488,22 @@ impl App {
             return;
         };
         let (sender, receiver) = channel();
+        if let Some(project) = &self.project {
+            let (session, title, bpm, lang, ctx) = (
+                project.session.clone(),
+                project.title.clone(),
+                self.bpm,
+                self.lang,
+                ctx.clone(),
+            );
+            std::thread::spawn(move || {
+                let _ = sender.send(session.write_all(&mix, bpm, &folder, &title, lang));
+                ctx.request_repaint();
+            });
+            self.writing = Some(receiver);
+            self.written = None;
+            return;
+        }
         let (title, bpm, linked, lang, ctx) = (
             output::title(&first.path),
             self.bpm,
@@ -612,6 +799,7 @@ impl App {
                     self.pick(ui.ctx(), false);
                 }
                 if !self.sources.is_empty() && ui.button(self.t("Tout retirer", "Remove all")).clicked() {
+                    self.close();
                     self.sources.clear();
                     self.folder = None;
                     self.changed(ui.ctx());
@@ -659,6 +847,11 @@ impl App {
                 "One WAV file per track, all exported from the same point. The name of the file says what it holds: vocal, bass, kick, guitar…",
             ))
             .size(13.0));
+            ui.label(dim(self.t(
+                "Ou un projet Bitwig Studio exporté en DAWproject (File › Export Project…) : le fichier, ou le dossier où il se trouve.",
+                "Or a Bitwig Studio project exported as DAWproject (File › Export Project…): the file, or the folder it is in.",
+            ))
+            .size(13.0));
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 let width = 190.0 * 2.0 + 8.0;
@@ -673,6 +866,65 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Which project the tracks come from, and what becomes of its other tracks.
+    fn project_line(&self, ui: &mut Ui) {
+        let Some(project) = &self.project else { return };
+        let lang = self.lang;
+        let name = project.path.file_name().unwrap_or_default().to_string_lossy();
+        let left: Vec<String> = project
+            .session
+            .entries
+            .iter()
+            .filter(|entry| entry.standing != Standing::Mixed)
+            .map(|entry| format!("{} ({})", entry.name, entry.standing.text(lang)))
+            .collect();
+        egui::Frame::new()
+            .fill(CARD)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(self.t("Projet", "Project")).color(TEXT_DIM).size(12.0));
+                    ui.label(RichText::new(name).strong())
+                        .on_hover_text(project.path.display().to_string());
+                    ui.label(dim(self.t(
+                        "remixé de zéro ; l'original n'est pas touché, le mix s'écrit dans un dossier à part.",
+                        "mixed again from scratch; the original is not touched, the mix goes to a folder of its own.",
+                    )));
+                });
+                if !left.is_empty() {
+                    ui.add(
+                        egui::Label::new(dim(format!(
+                            "{} {}",
+                            self.t("Pistes gardées telles quelles :", "Tracks kept as they are:"),
+                            left.join(" · ")
+                        )))
+                        .wrap(),
+                    );
+                }
+                if let Some(host) = &project.stale {
+                    let host = host.file_name().unwrap_or_default().to_string_lossy();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(match lang {
+                                Lang::Fr => format!(
+                                    "{host} a été enregistré après cet export : s'il a changé depuis, exportez-le de nouveau (File › Export Project…) et rouvrez le dossier."
+                                ),
+                                Lang::En => format!(
+                                    "{host} was saved after this export: if it has changed since, export it again (File › Export Project…) and open the folder again."
+                                ),
+                            })
+                            .color(WARN)
+                            .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        ui.add_space(4.0);
     }
 
     fn header(&self, ui: &mut Ui, columns: &Columns) {
@@ -1329,11 +1581,13 @@ impl App {
                 if (tempo.drag_stopped() || tempo.lost_focus()) && self.options.align > 0.0 && self.bpm != self.mixed_bpm {
                     self.changed(ui.ctx());
                 }
-                let label = self.t("Sans copier le son", "Without copying the sound");
-                ui.checkbox(&mut self.linked, label).on_hover_text(self.lang.pick(
-                    "Le projet pointe vers vos fichiers au lieu d'en contenir une copie.",
-                    "The project points at your files instead of holding a copy.",
-                ));
+                if self.project.is_none() {
+                    let label = self.t("Sans copier le son", "Without copying the sound");
+                    ui.checkbox(&mut self.linked, label).on_hover_text(self.lang.pick(
+                        "Le projet pointe vers vos fichiers au lieu d'en contenir une copie.",
+                        "The project points at your files instead of holding a copy.",
+                    ));
+                }
             });
         });
         ui.horizontal(|ui| {
@@ -1372,6 +1626,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.close();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.collect(ctx);
         let dropped: Vec<PathBuf> = ctx.input(|input| {
@@ -1435,9 +1693,24 @@ impl eframe::App for App {
                         });
                     ui.add_space(4.0);
                 }
-                if self.sources.is_empty() {
+                if let Some((path, _)) = &self.opening {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    ui.add_space(ui.available_height() * 0.4);
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Spinner::new().size(26.0));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("{} {name}…", self.t("Lecture de", "Reading"))).size(16.0));
+                        ui.label(dim(self.t(
+                            "Les pistes du projet sont mises à plat, une par une.",
+                            "The tracks of the project are laid flat, one by one.",
+                        )));
+                    });
+                } else if self.sources.is_empty() {
                     self.empty(ui, hovering);
                 } else {
+                    if self.project.is_some() {
+                        self.project_line(ui);
+                    }
                     egui::Frame::new()
                         .fill(CARD)
                         .corner_radius(8.0)

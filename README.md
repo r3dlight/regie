@@ -229,7 +229,11 @@ state holds the whole take: a project grows by about the size of each vocal file
 ## Mixing a saved project again
 
 `regie --project song.dawproject` takes a project the host exported (in Bitwig Studio: File ›
-Export, DAWproject) and mixes it again from scratch, at the tempo of the project:
+Export Project…, DAWproject) and mixes it again from scratch, at the tempo of the project. In the
+window, open or drop the `.dawproject` file, or the folder it is in: the folder of a Bitwig
+project will do as soon as the export is saved there. The `.bwproject` file of Bitwig itself is
+not read, and the recordings of the `recordings` subfolder are not stems to mix: they are raw
+takes, without their place in the song.
 
 - **Tracks that play and hold sound** are laid flat, one file each from the start of the song,
   and mixed. Their devices, fader, pan and automation are replaced by what Régie decides.
