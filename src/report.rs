@@ -412,6 +412,30 @@ pub fn scale(lang: Lang, root: u8) -> String {
     }
 }
 
+/// The root of a major scale (0 for C) from a name of its tonic, in French or in English, with
+/// `#` or `b`: `mi`, `E`, `fa#`, `Bb`. The key of a minor song is given by its relative major.
+pub fn root(name: &str) -> Option<u8> {
+    let name = name.trim().to_lowercase().replace('♯', "#").replace('♭', "b");
+    let (note, turn) = match name.strip_suffix('#') {
+        Some(note) => (note, 1),
+        None => match name.strip_suffix('b').filter(|note| !note.is_empty()) {
+            Some(note) => (note, 11),
+            None => (name.as_str(), 0),
+        },
+    };
+    let natural = match note {
+        "do" | "ut" | "c" => 0,
+        "ré" | "re" | "d" => 2,
+        "mi" | "e" => 4,
+        "fa" | "f" => 5,
+        "sol" | "g" => 7,
+        "la" | "a" => 9,
+        "si" | "b" => 11,
+        _ => return None,
+    };
+    Some((natural + turn) % 12)
+}
+
 /// What one plugin was set to do, in a line.
 pub fn device(lang: Lang, device: &Device) -> String {
     let percent = |share: f64| format!("{:.0} %", share * 100.0);

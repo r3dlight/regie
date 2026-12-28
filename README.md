@@ -68,6 +68,7 @@ regie --demo /tmp/trial && regie /tmp/trial
 | `--voice <style>` | Treatment of the vocals: `natural` (default), `modern`, `vintage`, `intimate`, `spoken`. |
 | `--amount <%>` | How much of that treatment, 100 by default, from 0 to 150. |
 | `--tune <%>` | Share of the way the notes go to their scale in Tessiture, 50 by default; 0 leaves Tessiture out. |
+| `--key <note>` | Major scale of the vocals, by its tonic (`E`, `F#`, `Bb`); a minor song is given by its relative major. By default, read from what is sung. |
 | `--no-plugins` | No Tessiture, Épure or Relief on the tracks. |
 | `--role <word>=<role>` | Role of the tracks whose name holds this word, when the name does not say it. Roles: `lead`, `backing`, `kick`, `snare`, `drums`, `bass`, `guitar`, `keys`, `other`. Can be given several times. |
 | `--ride all\|lead\|none` | Fader moves: on every track (default), on the lead vocal only, or none. |
@@ -197,8 +198,9 @@ their state: what is measured and played back in the window is what they do. In 
 open on those settings, to adjust or to switch off.
 
 - **Lead and backing vocals**: Tessiture (the notes are brought towards their scale by the share
-  asked with `--tune`; the scale is the major one, or its relative minor, that holds at least
-  nine tenths of what is sung, otherwise every semitone), then Épure (noise, breaths, sibilants,
+  asked with `--tune`; the scale is the one given with `--key` or chosen in the window, otherwise
+  the major one, or its relative minor, that holds at least four fifths of what is sung,
+  otherwise every semitone: a wrong note then stays wrong, on its nearest semitone), then Épure (noise, breaths, sibilants,
   pops, mouth clicks), then Relief, then the equaliser.
 - **Bass, guitars, keys**: Relief, only if the level of the track ranges widely (6 dB for a bass,
   10 dB for the others, between what it is above nine tenths and one tenth of the time).

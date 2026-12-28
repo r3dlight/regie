@@ -142,8 +142,16 @@ pub struct Grid {
 impl Grid {
     /// The grid of a tempo, in lines per beat, as the starts of the other tracks place it.
     /// `starts` are in seconds, with a weight each.
+    ///
+    /// A player sits on the beat and its half far better than on the sixteenth: a hand that is
+    /// thirty milliseconds loose spreads its starts over a fifth of a step of a sixteenth at
+    /// 100 BPM, and no more than a tenth of that of an eighth. So the fit is also read on the
+    /// coarser grids of the same tempo, down to the beat, and the one the tracks sit on best
+    /// says how far the grid is trusted and where its lines fall: every line of a coarser grid
+    /// is a line of this one.
     pub fn read(bpm: f64, per_beat: u32, starts: &[(f64, f64)]) -> Grid {
-        let step = 60.0 / bpm / per_beat.max(1) as f64;
+        let per_beat = per_beat.max(1);
+        let step = 60.0 / bpm / per_beat as f64;
         if starts.len() < STARTS_NEEDED {
             return Grid {
                 step,
@@ -151,17 +159,31 @@ impl Grid {
                 fit: None,
             };
         }
-        let (mut x, mut y, mut total) = (0.0, 0.0, 0.0);
-        for (at, weight) in starts {
-            let turn = TAU * (at / step).fract();
-            x += weight * turn.cos();
-            y += weight * turn.sin();
-            total += weight;
+        // The offset and the fit of the starts against lines this far apart.
+        let against = |step: f64| {
+            let (mut x, mut y, mut total) = (0.0, 0.0, 0.0);
+            for (at, weight) in starts {
+                let turn = TAU * (at / step).fract();
+                x += weight * turn.cos();
+                y += weight * turn.sin();
+                total += weight;
+            }
+            (y.atan2(x) / TAU * step, (x * x + y * y).sqrt() / total.max(1e-12))
+        };
+        let (mut offset, mut fit) = against(step);
+        let mut lines = per_beat;
+        while lines % 2 == 0 {
+            lines /= 2;
+            let (coarse, held) = against(60.0 / bpm / lines as f64);
+            if held > fit {
+                // Brought back to within half a step of the fine grid.
+                (offset, fit) = (coarse - (coarse / step).round() * step, held);
+            }
         }
         Grid {
             step,
-            offset: y.atan2(x) / TAU * step,
-            fit: Some((x * x + y * y).sqrt() / total.max(1e-12)),
+            offset,
+            fit: Some(fit),
         }
     }
 
@@ -451,5 +473,23 @@ mod tests {
         // Too few starts to tell: the lines of the tempo, as they are.
         let few = Grid::read(120.0, 4, &played[..5]);
         assert!(few.trusted() && few.fit.is_none() && few.offset == 0.0);
+    }
+
+    #[test]
+    fn a_loose_hand_on_eighth_notes_still_gives_a_grid_of_sixteenths() {
+        // A guitar at 100 BPM, 20 ms late, each stroke up to 45 ms early or late: too loose to
+        // sit on the sixteenths, which are 150 ms apart, but plainly on the eighths.
+        let mut seed = 7u32;
+        let mut loose = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f64 / (1u32 << 24) as f64 * 0.09 - 0.045
+        };
+        let played: Vec<(f64, f64)> = (0..400).map(|n| (n as f64 * 0.3 + 0.02 + loose(), 1.0)).collect();
+        let grid = Grid::read(100.0, 4, &played);
+        assert!((grid.step - 0.15).abs() < 1e-9);
+        assert!(grid.trusted(), "{grid:?}");
+        assert!((grid.offset - 0.02).abs() < 0.008, "{grid:?}");
+        // Against another tempo it is still no grid.
+        assert!(!Grid::read(93.0, 4, &played).trusted());
     }
 }

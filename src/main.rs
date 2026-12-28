@@ -30,6 +30,8 @@ Options
       --voice <style>     traitement des voix : naturel (par défaut), moderne, vintage, intime, parle
       --amount <%>        dose de ce traitement (100 par défaut, de 0 à 150)
       --tune <%>          part du chemin que les notes font vers leur gamme (50 par défaut, 0 : aucun)
+      --key <note>        gamme majeure des voix, par sa tonique : mi, fa#, sib… (un morceau mineur se
+                          donne par son relatif majeur) ; par défaut, lue dans ce qui est chanté
       --no-plugins        ni Tessiture, ni Épure, ni Relief sur les pistes
       --role <mot>=<rôle> rôle des pistes dont le nom contient ce mot. Rôles : voix, choeurs,
                           kick, snare, batterie, basse, guitare, claviers, autre
@@ -74,6 +76,8 @@ Options
                           spoken
       --amount <%>        how much of that treatment (100 by default, from 0 to 150)
       --tune <%>          share of the way the notes go to their scale (50 by default, 0 for none)
+      --key <note>        major scale of the vocals, by its tonic: E, F#, Bb… (a minor song is given
+                          by its relative major); by default, read from what is sung
       --no-plugins        no Tessiture, Épure or Relief on the tracks
       --role <word>=<role> role of the tracks whose name holds this word. Roles: lead, backing,
                           kick, snare, drums, bass, guitar, keys, other
@@ -237,6 +241,15 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     "all" => Ride::All,
                     other => return Err(format!("--ride {other} : lead / all / none")),
                 }
+            }
+            "--key" => {
+                let name = value(arg)?;
+                parsed.options.key = Some(report::root(&name).ok_or_else(|| {
+                    format!(
+                        "--key {name} : {}",
+                        lang.pick("une note, comme mi, fa# ou sib", "a note, such as E, F# or Bb")
+                    )
+                })?);
             }
             "--align" | "--amount" | "--tune" | "--ride-depth" => {
                 let share = number(arg, value(arg)?)? / 100.0;

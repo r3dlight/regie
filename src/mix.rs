@@ -56,6 +56,9 @@ pub struct Options {
     pub voice: Style,
     pub amount: f64,
     pub tune: f64,
+    /// The scale the voices are tuned to: the major scale on this root (0 for C), which is also
+    /// its relative minor, or `None` to read it from what is sung.
+    pub key: Option<u8>,
 }
 
 impl Default for Options {
@@ -76,6 +79,7 @@ impl Default for Options {
             voice: Style::Natural,
             amount: 1.0,
             tune: 0.0,
+            key: None,
         }
     }
 }
@@ -1328,7 +1332,7 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
     let mut tone = Vec::new();
     if options.plugins {
         let treatment = if voice {
-            chain::voice(&mut audio, options.voice, options.amount, options.tune)
+            chain::voice(&mut audio, options.voice, options.amount, options.tune, options.key)
         } else {
             chain::instrument(&mut audio, track.role)
         };

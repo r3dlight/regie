@@ -574,6 +574,11 @@ fn style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+/// A text with the signs of sharp and flat written as the fonts of the window have them.
+fn plain(text: String) -> String {
+    text.replace('♯', "#").replace('♭', "b")
+}
+
 fn dim(text: impl Into<String>) -> RichText {
     RichText::new(text).color(TEXT_DIM).size(12.0)
 }
@@ -1090,7 +1095,8 @@ impl App {
                                     ui.label(dim("–"));
                                 }
                                 for device in &track.devices {
-                                    chip(ui, device.name, GOOD, false).on_hover_text(report::device(lang, device));
+                                    chip(ui, device.name, GOOD, false)
+                                        .on_hover_text(plain(report::device(lang, device)));
                                 }
                                 for band in &track.bands {
                                     match *band {
@@ -1373,6 +1379,50 @@ impl App {
                         "Share of the way each note goes to the note of its scale, in Tessiture. 0: Tessiture is not put on.",
                     ),
                 );
+                if self.options.tune > 0.0 {
+                    // The scale read from what is sung, as the mix shown found it.
+                    let read = self.mix.as_ref().and_then(|mix| {
+                        mix.tracks
+                            .iter()
+                            .flat_map(|track| &track.devices)
+                            .find_map(|device| match &device.summary {
+                                regie::chain::Summary::Tuned { root, .. } => Some(*root),
+                                _ => None,
+                            })
+                    });
+                    let every = lang.pick("tous les demi-tons", "every semitone");
+                    let shown = match (self.options.key, read) {
+                        (Some(root), _) => plain(report::scale(lang, root)),
+                        (None, Some(Some(root))) => format!("auto : {}", plain(report::scale(lang, root))),
+                        (None, Some(None)) => format!("auto : {every}"),
+                        (None, None) => "auto".to_string(),
+                    };
+                    // Not read: the wrong notes stay, each on its nearest semitone.
+                    let unread = self.options.key.is_none() && read == Some(None);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(lang.pick("Gamme", "Scale")).color(TEXT_DIM))
+                            .on_hover_text(lang.pick(
+                                "La gamme vers laquelle Tessiture ramène les notes. Auto : lue dans ce qui est chanté. Si elle n'est pas reconnue, chaque note va au demi-ton le plus proche et une fausse note reste fausse : donnez alors la tonalité du morceau.",
+                                "The scale Tessiture brings the notes to. Auto: read from what is sung. If it is not recognised, each note goes to the nearest semitone and a wrong note stays wrong: give the key of the song then.",
+                            ));
+                        let mut chosen = self.options.key;
+                        let text = RichText::new(shown).color(if unread { WARN } else { TEXT });
+                        egui::ComboBox::from_id_salt("key")
+                            .selected_text(text)
+                            .width(210.0)
+                            .height(420.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut chosen, None, "auto");
+                                for root in 0..12u8 {
+                                    ui.selectable_value(&mut chosen, Some(root), plain(report::scale(lang, root)));
+                                }
+                            });
+                        if chosen != self.options.key {
+                            self.options.key = chosen;
+                            changed = true;
+                        }
+                    });
+                }
             }
         });
         if changed {

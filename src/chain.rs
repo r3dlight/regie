@@ -288,14 +288,15 @@ pub fn range_db(audio: &Audio) -> f64 {
     (at(0.9) - at(0.1)) as f64
 }
 
-/// Treats a voice: tuned by Tessiture (`tune` of the way to the scale, 0 for not at all), cleaned
-/// by Épure, held by Relief, then coloured, as the style says.
+/// Treats a voice: tuned by Tessiture (`tune` of the way to the scale, 0 for not at all; `key`
+/// is the root of its major scale, or `None` to read the scale from what is sung), cleaned by
+/// Épure, held by Relief, then coloured, as the style says.
 #[cfg(feature = "plugins")]
-pub fn voice(audio: &mut Audio, style: Style, amount: f64, tune: f64) -> Treatment {
+pub fn voice(audio: &mut Audio, style: Style, amount: f64, tune: f64, key: Option<u8>) -> Treatment {
     let recipe = Recipe::of(style).at(amount);
     let mut devices = Vec::new();
     if tune > 0.0 {
-        devices.extend(real::tune(audio, tune.min(1.0)));
+        devices.extend(real::tune(audio, tune.min(1.0), key));
     }
     devices.extend(real::clean(audio, &recipe));
     devices.extend(real::compress(audio, &recipe.squeeze));
@@ -307,7 +308,7 @@ pub fn voice(audio: &mut Audio, style: Style, amount: f64, tune: f64) -> Treatme
 
 /// Without the plugins, a voice is left as it is.
 #[cfg(not(feature = "plugins"))]
-pub fn voice(_audio: &mut Audio, _style: Style, _amount: f64, _tune: f64) -> Treatment {
+pub fn voice(_audio: &mut Audio, _style: Style, _amount: f64, _tune: f64, _key: Option<u8>) -> Treatment {
     Treatment::default()
 }
 
@@ -399,8 +400,13 @@ mod real {
         }
     }
 
+    /// Share of what is sung that a scale has to hold to be taken for the scale of the song. A
+    /// choice: a voice that needs tuning sings out of its scale, and asking for more left a take
+    /// with 11 % of wrong notes tuned to every semitone, wrong notes included.
+    const HELD: f64 = 0.8;
+
     /// The major scale (or its relative minor: the same notes) that holds the most of what is
-    /// sung, if it holds nearly all of it; otherwise every semitone.
+    /// sung, if it holds most of it; otherwise every semitone.
     fn key(analysis: &Analysis) -> Scale {
         let mut sung = [0.0f64; 12];
         for note in &analysis.notes {
@@ -418,7 +424,7 @@ mod real {
                 .sum::<f64>()
         };
         let best = (0..12u8).max_by(|a, b| held(*a).total_cmp(&held(*b))).unwrap_or(0);
-        if total > 0.0 && held(best) >= 0.9 * total {
+        if total > 0.0 && held(best) >= HELD * total {
             Scale {
                 root: best,
                 kind: ScaleKind::Major,
@@ -431,12 +437,18 @@ mod real {
     /// A note nearer to its target than this is in tune: a tenth of a semitone.
     const IN_TUNE: f32 = 0.1;
 
-    pub fn tune(audio: &mut Audio, strength: f64) -> Option<Device> {
+    pub fn tune(audio: &mut Audio, strength: f64, given: Option<u8>) -> Option<Device> {
         let analysis = analyze_channels(audio.channels.clone(), audio.rate as f32, 0);
         if analysis.notes.is_empty() {
             return None;
         }
-        let scale = key(&analysis);
+        let scale = match given {
+            Some(root) => Scale {
+                root: root % 12,
+                kind: ScaleKind::Major,
+            },
+            None => key(&analysis),
+        };
         let edits: Vec<NoteEdit> = analysis
             .notes
             .iter()
@@ -814,7 +826,7 @@ mod real {
                 channels: vec![sung.clone()],
                 rate: RATE,
             };
-            let device = tune(&mut audio, 1.0).unwrap();
+            let device = tune(&mut audio, 1.0, None).unwrap();
             let Summary::Tuned { root, notes, moved, .. } = device.summary else {
                 panic!("a tuner")
             };
@@ -840,6 +852,71 @@ mod real {
                 "{:?}",
                 saved.shifts
             );
+        }
+
+        /// A tune in C major, well in tune, but for its first `wrong` notes, sung a semitone off:
+        /// on C sharp, E flat, F sharp and A flat.
+        fn with_wrong_notes(wrong: usize) -> Audio {
+            let melody: Vec<(f32, f32, f32)> = [60.0, 62.0, 64.0, 65.0, 67.0, 69.0, 71.0, 72.0, 67.0, 64.0]
+                .iter()
+                .enumerate()
+                .map(|(index, note)| {
+                    (
+                        if index < wrong {
+                            [61.0, 63.0, 66.0, 68.0][index]
+                        } else {
+                            *note
+                        },
+                        0.4,
+                        0.5,
+                    )
+                })
+                .collect();
+            Audio {
+                channels: vec![tessiture::analysis::synth_melody(RATE as f32, &melody, 0.0)],
+                rate: RATE,
+            }
+        }
+
+        /// Notes sung out of C major.
+        fn wrong(audio: &Audio) -> usize {
+            analyze_channels(audio.channels.clone(), RATE as f32, 0)
+                .notes
+                .iter()
+                .filter(|note| [1, 3, 6, 8, 10].contains(&(note.pitch.round() as i32).rem_euclid(12)))
+                .count()
+        }
+
+        #[test]
+        fn a_wrong_note_does_not_hide_the_scale_and_is_taken_out_of_it() {
+            let mut audio = with_wrong_notes(1);
+            assert_eq!(wrong(&audio), 1);
+            let device = tune(&mut audio, 1.0, None).unwrap();
+            let Summary::Tuned { root, .. } = device.summary else {
+                panic!("a tuner")
+            };
+            assert_eq!(root, Some(0), "C major, in spite of the C sharp");
+            assert_eq!(wrong(&audio), 0, "the C sharp went to a note of the scale");
+        }
+
+        #[test]
+        fn the_scale_given_is_used_whatever_is_sung() {
+            // Too many wrong notes for the scale to be read: every semitone, and they stay.
+            let mut audio = with_wrong_notes(4);
+            let device = tune(&mut audio, 1.0, None).unwrap();
+            let Summary::Tuned { root, .. } = device.summary else {
+                panic!("a tuner")
+            };
+            assert_eq!(root, None);
+            assert_eq!(wrong(&audio), 4);
+            // Told the scale, the same notes leave it.
+            let mut audio = with_wrong_notes(4);
+            let device = tune(&mut audio, 1.0, Some(0)).unwrap();
+            let Summary::Tuned { root, .. } = device.summary else {
+                panic!("a tuner")
+            };
+            assert_eq!(root, Some(0));
+            assert_eq!(wrong(&audio), 0);
         }
     }
 }

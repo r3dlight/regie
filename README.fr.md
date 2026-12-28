@@ -72,6 +72,7 @@ regie --demo /tmp/essai && regie /tmp/essai
 | `--voice <style>` | Traitement des voix : `naturel` (par défaut), `moderne`, `vintage`, `intime`, `parle`. |
 | `--amount <%>` | Dose de ce traitement, 100 par défaut, de 0 à 150. |
 | `--tune <%>` | Part du chemin que les notes font vers leur gamme dans Tessiture, 50 par défaut ; 0 ne pose pas Tessiture. |
+| `--key <note>` | Gamme majeure des voix, par sa tonique (`mi`, `fa#`, `sib`) ; un morceau mineur se donne par son relatif majeur. Par défaut, lue dans ce qui est chanté. |
 | `--no-plugins` | Ni Tessiture, ni Épure, ni Relief sur les pistes. |
 | `--role <mot>=<rôle>` | Rôle des pistes dont le nom contient ce mot, quand le nom ne le dit pas. Rôles : `voix`, `choeurs`, `kick`, `snare`, `batterie`, `basse`, `guitare`, `claviers`, `autre`. Peut être donnée plusieurs fois. |
 | `--ride all\|lead\|none` | Suivi du fader : sur toutes les pistes (par défaut), sur la voix seule, ou aucun. |
@@ -210,8 +211,9 @@ ce qui est mesuré et rejoué dans la fenêtre est ce qu'ils font. Dans l'hôte,
 réglages, à ajuster ou à couper.
 
 - **Voix et chœurs** : Tessiture (les notes sont ramenées vers leur gamme de la part demandée par
-  `--tune` ; la gamme est la gamme majeure, ou sa relative mineure, qui contient au moins neuf
-  dixièmes de ce qui est chanté, sinon tous les demi-tons), puis Épure (bruit, respirations,
+  `--tune` ; la gamme est celle donnée par `--key` ou choisie dans la fenêtre, sinon la gamme
+  majeure, ou sa relative mineure, qui contient au moins quatre cinquièmes de ce qui est chanté,
+  sinon tous les demi-tons : une fausse note reste alors fausse, sur son demi-ton le plus proche), puis Épure (bruit, respirations,
   sifflantes, plosives, bruits de bouche), puis Relief, puis l'égaliseur.
 - **Basse, guitares, claviers** : Relief, seulement si le niveau de la piste varie beaucoup (6 dB
   pour une basse, 10 dB pour les autres, entre ce qu'il dépasse neuf dixièmes et un dixième du
