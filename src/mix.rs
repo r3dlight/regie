@@ -1501,14 +1501,18 @@ fn dipped(points: &[(f64, f64)], breaths: &[(f64, f64)], depth: f64) -> Vec<(f64
     let mut rest = points.iter().copied().peekable();
     for &(from, to) in breaths {
         let ramp = BREATH_RAMP.min((to - from) / 3.0);
-        while let Some(point) = rest.next_if(|point| point.0 < from) {
+        while let Some(point) = rest.next_if(|point| point.0 < from - ramp) {
             out.push(point);
         }
-        out.push((from, ride_at(points, from)));
-        out.push((from + ramp, ride_at(points, from + ramp) - depth));
+        while rest.next_if(|point| point.0 < from).is_some() {}
+        // Down before the breath, whose start is its loudest part; back up inside it, so that
+        // the note that follows is whole.
+        let down = (from - ramp).max(out.last().map_or(0.0, |last: &(f64, f64)| last.0));
+        out.push((down, ride_at(points, down)));
+        out.push((from, ride_at(points, from) - depth));
         // The moves of the ride inside a breath go down with it.
         while let Some(point) = rest.next_if(|point| point.0 <= to) {
-            if point.0 > from + ramp && point.0 < to - ramp {
+            if point.0 > from && point.0 < to - ramp {
                 out.push((point.0, point.1 - depth));
             }
         }
@@ -2267,9 +2271,9 @@ mod tests {
         assert!(out.windows(2).all(|pair| pair[0].0 <= pair[1].0), "{out:?}");
         for (time, wanted) in [
             (0.0, 1.0),
-            (3.99, 1.0),
-            (4.0, 1.0),
-            (4.03, -5.0),
+            (3.96, 1.0),
+            (3.97, 1.0),
+            (4.0, -5.0),
             (4.25, -5.0),
             (4.47, -5.0),
             (4.5, 1.0),

@@ -617,18 +617,74 @@ mod real {
     const BREATH_GAP: f64 = 0.08;
     const BREATH_LEAST: f64 = 0.12;
 
-    /// Where Épure heard breaths, from its columns: one every `step` seconds, `late` seconds
-    /// behind the sound.
-    fn breaths(marks: &[bool], step: f64, late: f64) -> Vec<(f64, f64)> {
-        let mut spans: Vec<(f64, f64)> = Vec::new();
-        for (index, _) in marks.iter().enumerate().filter(|(_, mark)| **mark) {
-            let from = (index as f64 * step - late).max(0.0);
-            match spans.last_mut() {
-                Some(last) if from - last.1 <= BREATH_GAP => last.1 = from + step,
-                _ => spans.push((from, from + step)),
+    /// A breath is followed back to its start and on to its end over what is neither a note nor
+    /// silence, this far at most, in seconds: the hiss an intake of air starts with is its
+    /// loudest part, and too loud and too bright for Épure to call it a breath as it comes.
+    const BREATH_BACK: f64 = 0.15;
+    const BREATH_ON: f64 = 0.10;
+    /// Silence, for that, is what stands this far under the breath, in decibels.
+    const BREATH_OVER_SILENCE_DB: f32 = 15.0;
+    /// A sibilant this close after a note belongs to the word, not to the breath. In seconds.
+    const WORD_END: f64 = 0.04;
+
+    /// What Épure read in one of its columns.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Mark {
+        pub breath: bool,
+        pub voice: bool,
+        pub sibilant: bool,
+        pub level_db: f32,
+    }
+
+    /// Where the voice breathes, from the columns of Épure: one every `step` seconds, `late`
+    /// seconds behind the sound. Each breath it heard is followed to its true start and end.
+    pub(super) fn breaths(marks: &[Mark], step: f64, late: f64) -> Vec<(f64, f64)> {
+        // First and last column of each breath, the short gaps bridged.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (index, _) in marks.iter().enumerate().filter(|(_, mark)| mark.breath) {
+            match runs.last_mut() {
+                Some(last) if (index - last.1) as f64 * step <= BREATH_GAP => last.1 = index,
+                _ => runs.push((index, index)),
             }
         }
-        spans.retain(|(from, to)| to - from >= BREATH_LEAST);
+        let columns = |seconds: f64| (seconds / step).round() as usize;
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        for (first, last) in runs {
+            if (last + 1 - first) as f64 * step < BREATH_LEAST {
+                continue;
+            }
+            let held = &marks[first..=last];
+            let mean = held.iter().map(|mark| mark.level_db).sum::<f32>() / held.len() as f32;
+            let air = |mark: &Mark| !mark.voice && mark.level_db > mean - BREATH_OVER_SILENCE_DB;
+            let mut from = first;
+            while from > 0 && first - from < columns(BREATH_BACK) && air(&marks[from - 1]) {
+                from -= 1;
+            }
+            // The "s" a word ends on, straight after its last note, is left to the word.
+            let word = |index: usize| {
+                marks[index.saturating_sub(columns(WORD_END))..index]
+                    .iter()
+                    .any(|mark| mark.voice)
+            };
+            if from < first && marks[from].sibilant && word(from) {
+                while from < first && marks[from].sibilant {
+                    from += 1;
+                }
+            }
+            let mut to = last;
+            while to + 1 < marks.len()
+                && to - last < columns(BREATH_ON)
+                && air(&marks[to + 1])
+                && !marks[to + 1].sibilant
+            {
+                to += 1;
+            }
+            let span = ((from as f64 * step - late).max(0.0), (to + 1) as f64 * step - late);
+            match spans.last_mut() {
+                Some(before) if span.0 <= before.1 => before.1 = span.1,
+                _ => spans.push(span),
+            }
+        }
         spans
     }
 
@@ -657,7 +713,14 @@ mod real {
         let mut heard = idle.then(|| audio.channels.clone());
         let frames = audio.frames() + latency;
         run(heard.as_mut().unwrap_or(&mut audio.channels), latency, |block| {
-            cleaner.process(&settings, block, |column| marks.push(column.kinds & kind::BREATH != 0))
+            cleaner.process(&settings, block, |column| {
+                marks.push(Mark {
+                    breath: column.kinds & kind::BREATH != 0,
+                    voice: column.kinds & kind::VOICE != 0,
+                    sibilant: column.kinds & kind::SIBILANT != 0,
+                    level_db: column.level_db,
+                })
+            })
         });
         let found = if find && !marks.is_empty() {
             let rate = audio.rate as f64;
@@ -1065,6 +1128,49 @@ mod real {
             assert_eq!(id, "org.r3dlight.tole");
             assert!((state["params"]["decay"]["f32"].as_f64().unwrap() - 1.2).abs() < 1e-6);
             assert!((state["params"]["mix"]["f32"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+        }
+
+        #[test]
+        fn a_breath_is_followed_back_to_the_hiss_it_starts_with() {
+            let mark = |breath, voice, sibilant, level_db| Mark {
+                breath,
+                voice,
+                sibilant,
+                level_db,
+            };
+            let step = 0.005;
+            // A note, 60 ms of silence, a bright loud intake of 30 ms, 20 ms of air, then the
+            // breath as Épure hears it for 300 ms, a faint tail, and the next note.
+            let mut marks = vec![mark(false, true, false, -18.0); 40];
+            marks.extend(vec![mark(false, false, false, -62.0); 12]);
+            marks.extend(vec![mark(false, false, true, -30.0); 6]);
+            marks.extend(vec![mark(false, false, false, -42.0); 4]);
+            marks.extend(vec![mark(true, false, false, -40.0); 60]);
+            marks.extend(vec![mark(false, false, false, -44.0); 6]);
+            marks.extend(vec![mark(false, true, false, -20.0); 40]);
+            let spans = breaths(&marks, step, 0.0);
+            assert_eq!(spans.len(), 1);
+            assert!(
+                (spans[0].0 - 0.26).abs() < 1e-9,
+                "from the intake, not before: {:?}",
+                spans[0]
+            );
+            assert!(
+                (spans[0].1 - 0.64).abs() < 1e-9,
+                "to the note, not into it: {:?}",
+                spans[0]
+            );
+            // The "s" a word ends on, right before a breath, stays with the word.
+            let mut marks = vec![mark(false, true, false, -18.0); 40];
+            marks.extend(vec![mark(false, false, true, -30.0); 10]);
+            marks.extend(vec![mark(true, false, false, -40.0); 60]);
+            let spans = breaths(&marks, step, 0.0);
+            assert!((spans[0].0 - 0.25).abs() < 1e-9, "{:?}", spans[0]);
+            // What is too short for a fader is left alone.
+            let mut marks = vec![mark(false, false, false, -70.0); 20];
+            marks.extend(vec![mark(true, false, false, -40.0); 10]);
+            marks.extend(vec![mark(false, false, false, -70.0); 20]);
+            assert!(breaths(&marks, step, 0.0).is_empty());
         }
 
         #[test]
