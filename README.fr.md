@@ -331,6 +331,27 @@ cargo run --release -- --demo /tmp/essai && cargo run --release -- /tmp/essai
 `src/zip.rs` le fichier de projet ; `src/report.rs` le rapport dans les deux langues ;
 `src/demo.rs` le morceau synthétique.
 
+## Morceau de référence
+
+Régie peut tenir le mix contre un morceau dont vous aimez le son. Il en mesure quatre choses :
+la répartition du son du grave à l'aigu (par tiers d'octave, de 50 Hz à 12,5 kHz), la largeur
+stéréo, les nuances (de combien le volume varie au fil du morceau) et la hauteur des crêtes.
+Le niveau d'ensemble ne compte pas. Seules ces mesures sont gardées, dans
+`~/.local/share/regie/references` ; le son ne l'est jamais. Une référence mesurée une fois sert
+pour tous les projets.
+
+Deux façons de la mesurer, dans la fenêtre (carte « Référence ») comme en ligne de commande :
+
+- **un fichier** que vous possédez (`--reference titre.flac`) ;
+- **l'écoute de ce qui joue** (`--listen "Nom du titre"`, bouton « Écouter ce qui joue ») : lancez
+  l'écoute, jouez le titre dans votre lecteur de streaming, terminez. Le son est pris à la sortie
+  de l'ordinateur par `parec` (PipeWire ou PulseAudio). Coupez la normalisation du volume dans le
+  lecteur, et ne laissez rien d'autre jouer pendant ce temps.
+
+La comparaison dit où le mix s'écarte, par zone et au demi-décibel ; elle ne change rien d'elle-même.
+Un écart de moins de 1,5 dB n'est pas signalé. Un mix avant mastering a des crêtes plus hautes
+qu'un titre publié : c'est attendu.
+
 ## Sources
 
 - UIT-R BS.1770-4, *Algorithms to measure audio programme loudness and true-peak audio level* ;
@@ -355,24 +376,3 @@ cargo run --release -- --demo /tmp/essai && cargo run --release -- /tmp/essai
 ## Licence
 
 GPL-3.0-or-later, voir [LICENSE](LICENSE).
-
-## Morceau de référence
-
-Régie peut tenir le mix contre un morceau dont vous aimez le son. Il en mesure quatre choses :
-la répartition du son du grave à l'aigu (par tiers d'octave, de 50 Hz à 12,5 kHz), la largeur
-stéréo, les nuances (de combien le volume varie au fil du morceau) et la hauteur des crêtes.
-Le niveau d'ensemble ne compte pas. Seules ces mesures sont gardées, dans
-`~/.local/share/regie/references` ; le son ne l'est jamais. Une référence mesurée une fois sert
-pour tous les projets.
-
-Deux façons de la mesurer, dans la fenêtre (carte « Référence ») comme en ligne de commande :
-
-- **un fichier** que vous possédez (`--reference titre.flac`) ;
-- **l'écoute de ce qui joue** (`--listen "Nom du titre"`, bouton « Écouter ce qui joue ») : lancez
-  l'écoute, jouez le titre dans votre lecteur de streaming, terminez. Le son est pris à la sortie
-  de l'ordinateur par `parec` (PipeWire ou PulseAudio). Coupez la normalisation du volume dans le
-  lecteur, et ne laissez rien d'autre jouer pendant ce temps.
-
-La comparaison dit où le mix s'écarte, par zone et au demi-décibel ; elle ne change rien d'elle-même.
-Un écart de moins de 1,5 dB n'est pas signalé. Un mix avant mastering a des crêtes plus hautes
-qu'un titre publié : c'est attendu.

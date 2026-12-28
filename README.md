@@ -310,6 +310,27 @@ cargo run --release -- --demo /tmp/trial && cargo run --release -- /tmp/trial
 `src/zip.rs` the project file; `src/report.rs` the report in both languages; `src/demo.rs` the
 synthetic song.
 
+## Reference song
+
+Régie can hold the mix against a song whose sound you like. It measures four things of it: how
+the sound is shared out from the lows to the highs (by third of an octave, from 50 Hz to
+12.5 kHz), the stereo width, the dynamics (how far the loudness ranges along the song) and how
+high the peaks stand. The overall level does not count. Only these figures are kept, in
+`~/.local/share/regie/references`; the sound never is. A reference measured once serves every
+project.
+
+Two ways to measure it, in the window (the "Reference" card) as on the command line:
+
+- **a file** you own (`--reference song.flac`);
+- **listening to what plays** (`--listen "Name of the song"`, the "Listen to what plays" button):
+  start listening, play the song in your streaming player, end. The sound is taken at the output
+  of the computer through `parec` (PipeWire or PulseAudio). Turn off loudness normalisation in the
+  player, and let nothing else play meanwhile.
+
+The comparison says where the mix differs, by zone and to the half decibel; it changes nothing by
+itself. A gap under 1.5 dB is not reported. A mix before mastering has higher peaks than a
+released song: that is expected.
+
 ## Sources
 
 - ITU-R BS.1770-4, *Algorithms to measure audio programme loudness and true-peak audio level*;
@@ -334,24 +355,3 @@ synthetic song.
 ## Licence
 
 GPL-3.0-or-later, see [LICENSE](LICENSE).
-
-## Reference song
-
-Régie can hold the mix against a song whose sound you like. It measures four things of it: how
-the sound is shared out from the lows to the highs (by third of an octave, from 50 Hz to
-12.5 kHz), the stereo width, the dynamics (how far the loudness ranges along the song) and how
-high the peaks stand. The overall level does not count. Only these figures are kept, in
-`~/.local/share/regie/references`; the sound never is. A reference measured once serves every
-project.
-
-Two ways to measure it, in the window (the "Reference" card) as on the command line:
-
-- **a file** you own (`--reference song.flac`);
-- **listening to what plays** (`--listen "Name of the song"`, the "Listen to what plays" button):
-  start listening, play the song in your streaming player, end. The sound is taken at the output
-  of the computer through `parec` (PipeWire or PulseAudio). Turn off loudness normalisation in the
-  player, and let nothing else play meanwhile.
-
-The comparison says where the mix differs, by zone and to the half decibel; it changes nothing by
-itself. A gap under 1.5 dB is not reported. A mix before mastering has higher peaks than a
-released song: that is expected.
