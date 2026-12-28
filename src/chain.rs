@@ -233,6 +233,8 @@ pub enum Summary {
         breath_db: f64,
         sibilance_db: f64,
     },
+    /// Tôle: the plate, how long it lasts and how much of it there is.
+    Reverbed { decay_s: f64, predelay_ms: f64, mix: f64 },
     /// Relief.
     Compressed {
         reading: Reading,
@@ -293,9 +295,20 @@ pub fn range_db(audio: &Audio) -> f64 {
 /// Treats a voice: tuned by Tessiture (`tune` of the way to the scale, 0 for not at all; `key`
 /// is the root of its major scale, or `None` to read the scale from what is sung), cleaned by
 /// Épure, held by Relief, then coloured, as the style says. With `breaths`, Épure leaves the
-/// breaths alone and says where they are, for the fader to come down on them.
+/// breaths alone and says where they are, for the fader to come down on them. `plate` is the
+/// share of the plate reverb Tôle put last (0 for none), set to the tempo `bpm`.
 #[cfg(feature = "plugins")]
-pub fn voice(audio: &mut Audio, style: Style, amount: f64, tune: f64, key: Option<u8>, breaths: bool) -> Treatment {
+#[allow(clippy::too_many_arguments)]
+pub fn voice(
+    audio: &mut Audio,
+    style: Style,
+    amount: f64,
+    tune: f64,
+    key: Option<u8>,
+    breaths: bool,
+    plate: f64,
+    bpm: f64,
+) -> Treatment {
     let mut recipe = Recipe::of(style).at(amount);
     if breaths {
         recipe.breath_db = 0.0;
@@ -307,6 +320,7 @@ pub fn voice(audio: &mut Audio, style: Style, amount: f64, tune: f64, key: Optio
     let (cleaner, found) = real::clean(audio, &recipe, breaths);
     devices.extend(cleaner);
     devices.extend(real::compress(audio, &recipe.squeeze));
+    devices.extend(real::reverb(audio, plate, bpm));
     Treatment {
         devices,
         tone: recipe.tone,
@@ -323,6 +337,8 @@ pub fn voice(
     _tune: f64,
     _key: Option<u8>,
     _breaths: bool,
+    _plate: f64,
+    _bpm: f64,
 ) -> Treatment {
     Treatment::default()
 }
@@ -361,6 +377,7 @@ mod real {
     use tessiture::persist::{self, SavedTake};
     use tessiture::scale::{Scale, ScaleKind};
     use tessiture::shift::{self, NoteEdit, Segment};
+    use tole::plate::{Plate, Settings as Plating};
 
     const BLOCK: usize = 1024;
 
@@ -546,6 +563,51 @@ mod real {
                 notes: analysis.notes.len(),
                 moved,
                 strength,
+            },
+        })
+    }
+
+    /// How long the plate lasts on a voice: two beats, so that the tail has fallen before the
+    /// next phrase, within what a plate is good at. A choice.
+    pub fn plate_decay(bpm: f64) -> f64 {
+        let beats = 120.0 / bpm.clamp(30.0, 300.0);
+        ((beats * 20.0).round() / 20.0).clamp(0.9, 2.5)
+    }
+
+    /// Puts the voice through the plate reverb Tôle: its "close vocal" start, the decay set to
+    /// the tempo, `mix` of plate in what comes out. The plate goes on a little after the take.
+    pub fn reverb(audio: &mut Audio, mix: f64, bpm: f64) -> Option<Device> {
+        if mix <= 0.0 {
+            return None;
+        }
+        let settings = Plating {
+            decay_s: plate_decay(bpm),
+            mix: mix.min(1.0),
+            ..tole::presets::PRESETS[0].settings
+        };
+        let mut plate = Plate::new(audio.rate as f64);
+        run(&mut audio.channels, 0, |block| plate.process(&settings, block, |_| {}));
+        let values = params(&[
+            ("predelay", float(settings.predelay_ms)),
+            ("decay", float(settings.decay_s)),
+            ("low", float(settings.low)),
+            ("high", float(settings.high)),
+            ("lowcut", float(settings.low_cut_hz)),
+            ("highcut", float(settings.high_cut_hz)),
+            ("modulation", float(settings.modulation)),
+            ("width", float(settings.width)),
+            ("duck", float(settings.duck_db)),
+            ("mix", float(settings.mix)),
+            ("bypass", switch(false)),
+        ]);
+        Some(Device {
+            id: "org.r3dlight.tole",
+            name: "Tole",
+            preset: preset("org.r3dlight.tole", values, Map::new(), false),
+            summary: Summary::Reverbed {
+                decay_s: settings.decay_s,
+                predelay_ms: settings.predelay_ms,
+                mix: settings.mix,
             },
         })
     }
@@ -976,6 +1038,33 @@ mod real {
             };
             assert_eq!(root, Some(0), "C major, in spite of the C sharp");
             assert_eq!(wrong(&audio), 0, "the C sharp went to a note of the scale");
+        }
+
+        #[test]
+        fn the_plate_is_set_to_the_tempo_and_rings_after_the_voice() {
+            assert_eq!(plate_decay(120.0), 1.0);
+            assert_eq!(plate_decay(100.0), 1.2);
+            assert_eq!(plate_decay(50.0), 2.4);
+            assert_eq!(plate_decay(200.0), 0.9);
+            let mut audio = Audio {
+                channels: vec![vec![0.0; RATE as usize * 2]; 2],
+                rate: RATE,
+            };
+            for channel in &mut audio.channels {
+                for (n, sample) in channel.iter_mut().take(4_800).enumerate() {
+                    *sample = (n as f32 * 0.06).sin() * 0.4;
+                }
+            }
+            assert!(reverb(&mut audio.clone(), 0.0, 120.0).is_none());
+            let device = reverb(&mut audio, 0.2, 100.0).unwrap();
+            assert_eq!(audio.frames(), RATE as usize * 2);
+            // Half a second after the sound has stopped, the plate is still heard.
+            let later = &audio.channels[0][RATE as usize / 2..RATE as usize];
+            assert!(later.iter().any(|sample| sample.abs() > 1e-4));
+            let (id, state) = opened(&device.preset, false);
+            assert_eq!(id, "org.r3dlight.tole");
+            assert!((state["params"]["decay"]["f32"].as_f64().unwrap() - 1.2).abs() < 1e-6);
+            assert!((state["params"]["mix"]["f32"].as_f64().unwrap() - 0.2).abs() < 1e-6);
         }
 
         #[test]

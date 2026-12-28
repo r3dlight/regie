@@ -68,6 +68,7 @@ regie --demo /tmp/essai && regie /tmp/essai
 | `-o`, `--out <dossier>` | Où écrire. Par défaut : `regie` dans le dossier des pistes. |
 | `--bpm <tempo>` | Tempo du morceau, 120 par défaut. Le son n'est pas étiré ; le tempo place l'automation, donc ne le changez pas ensuite dans l'hôte. Donné, les voix sont calées. |
 | `--align <%>` | Part du chemin que les voix font vers la grille, 50 par défaut ; 0 pour aucun. |
+| `--plate <%>` | Part de la réverbe à plaque Tôle posée sur les voix, après le compresseur : point de départ « voix proche », durée de deux temps au tempo du morceau (entre 0,9 et 2,5 s). 15 par défaut ; 0 pour aucune. |
 | `--breaths <dB>` | Ce dont le fader d'une voix descend sur chacune de ses respirations, par des points d'automation : elles restent dans la prise, moins fortes. 6 par défaut ; 0 pour les laisser à Épure. Il faut les plugins pour les trouver. |
 | `--reference <f>` | Un morceau dont vous aimez le mix, pour y comparer le vôtre : un fichier (WAV, ou tout format que lit `ffmpeg`) ou le nom d'une référence déjà mesurée. La comparaison s'affiche après le rapport. |
 | `--listen <nom>` | Mesure ce que joue l'ordinateur (un titre en streaming) et le garde sous ce nom ; Entrée pour terminer. |

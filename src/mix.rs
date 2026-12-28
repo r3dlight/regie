@@ -56,6 +56,8 @@ pub struct Options {
     /// How far the fader of a voice comes down on its breaths, in decibels: 0 leaves them to
     /// the plugin that cleans the voice. The breaths stay, lower: needs the plugins to find them.
     pub breaths: f64,
+    /// Share of the plate reverb Tôle on the voices, from 0 (none) to 1; it needs the plugins.
+    pub plate: f64,
     /// Whether the tracks go through the plugins they need, which are then written on them.
     pub plugins: bool,
     /// What is wanted of the voices, how much of it, and how far they are tuned to their scale
@@ -82,6 +84,7 @@ impl Default for Options {
             bpm: 120.0,
             align: 0.0,
             breaths: 6.0,
+            plate: 0.15,
             per_beat: 4,
             tight: 0.0,
             plugins: false,
@@ -1442,6 +1445,8 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
                 options.tune,
                 options.key,
                 options.breaths > 0.0,
+                options.plate,
+                options.bpm,
             )
         } else {
             chain::instrument(&mut audio, track.role)
@@ -2114,7 +2119,7 @@ mod tests {
         assert!(voice.aligned.is_some());
         if chain::AVAILABLE {
             let names: Vec<&str> = voice.devices.iter().map(|device| device.name).collect();
-            assert_eq!(names, ["Tessiture", "Epure", "Relief"]);
+            assert_eq!(names, ["Tessiture", "Epure", "Relief", "Tole"]);
             assert!(by_name(&mix, "01 Kick").devices.is_empty(), "the drums are left alone");
         }
         let (level, _) = mix.is.lead.unwrap();

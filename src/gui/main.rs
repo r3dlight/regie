@@ -2537,6 +2537,26 @@ impl App {
             changed |= slide(
                 ui,
                 lang,
+                lang.pick("Réverbe à plaque", "Plate reverb"),
+                &Help::new(
+                    lang,
+                    (
+                        "Part de la réverbe Tôle posée sur les voix, après le compresseur. Sa durée est calée sur le tempo (deux temps) et elle se retire un peu pendant le chant. À 0, Tôle n'est pas posée.",
+                        "Share of the Tôle reverb put on the vocals, after the compressor. Its decay is set to the tempo (two beats) and it ducks a little while singing. At 0, Tôle is not put on.",
+                    ),
+                    (
+                        "Une voix sèche paraît collée devant le mix ; 10 à 20 % de plaque lui donnent de l'espace sans l'éloigner. Tous les réglages restent modifiables dans le plugin, dans Bitwig.",
+                        "A dry vocal seems stuck in front of the mix; 10 to 20 % of plate gives it space without pushing it back. Every control can still be changed in the plugin, in Bitwig.",
+                    ),
+                ),
+                &mut self.options.plate,
+                (0.0, 0.4),
+                0.01,
+                percent,
+            );
+            changed |= slide(
+                ui,
+                lang,
                 lang.pick("Justesse", "Tuning"),
                 &Help::new(
                     lang,

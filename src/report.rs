@@ -518,6 +518,19 @@ pub fn device(lang: Lang, device: &Device) -> String {
             lang.pick("sifflantes", "sibilants"),
             lang.plain(*sibilance_db)
         ),
+        Summary::Reverbed {
+            decay_s,
+            predelay_ms,
+            mix,
+        } => format!(
+            "Tôle : {} {} s, {} {:.0} ms, {} {}",
+            lang.pick("plaque de", "plate of"),
+            lang.number(format!("{decay_s:.2}")),
+            lang.pick("pré-délai", "pre-delay"),
+            predelay_ms,
+            lang.pick("dosage", "mix"),
+            percent(*mix)
+        ),
         Summary::Compressed {
             reading,
             threshold_db,

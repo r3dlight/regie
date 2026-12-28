@@ -64,6 +64,7 @@ regie --demo /tmp/trial && regie /tmp/trial
 | `-o`, `--out <folder>` | Where to write. Default: `regie` inside the folder of the stems. |
 | `--bpm <tempo>` | Tempo of the song, 120 by default. The sound is not stretched; the tempo places the automation, so do not change it in the host afterwards. When it is given, the vocals are put in time. |
 | `--align <%>` | Share of the way the vocals go to the grid, 50 by default; 0 for none. |
+| `--plate <%>` | Share of the plate reverb Tôle put on the vocals, after the compressor: its "close vocal" start, a decay of two beats at the tempo of the song (between 0.9 and 2.5 s). 15 by default; 0 for none. |
 | `--breaths <dB>` | How far the fader of a voice comes down on each of its breaths, by automation points: they stay in the take, lower. 6 by default; 0 to leave them to Épure. The plugins are needed to find them. |
 | `--reference <f>` | A song whose mix you like, to hold yours against: a file (WAV, or anything `ffmpeg` reads) or the name of a reference measured before. The comparison is printed after the report. |
 | `--listen <name>` | Measures what the computer plays (a streamed song) and keeps it under that name; Enter to end. |

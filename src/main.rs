@@ -28,6 +28,8 @@ Options
       --bpm <tempo>       tempo du morceau (120 par défaut) ; ne le changez pas ensuite dans l'hôte.
                           Donné, les voix sont calées sur la grille de ce tempo
       --align <%>         part du chemin que les voix font vers la grille (50 par défaut, 0 : aucun)
+      --plate <%>         part de la réverbe à plaque Tôle sur les voix, calée sur le tempo
+                          (15 par défaut, 0 pour aucune, 50 au plus)
       --breaths <dB>      ce dont le fader d'une voix descend sur ses respirations, qui restent
                           dans la prise (6 par défaut, 0 pour les laisser à Épure)
       --reference <f>     un morceau dont vous aimez le mix, pour y comparer le vôtre : un fichier
@@ -82,6 +84,8 @@ Options
       --bpm <tempo>       tempo of the song (120 by default); do not change it in the host later.
                           When given, the vocals are put on the grid of that tempo
       --align <%>         share of the way the vocals go to the grid (50 by default, 0 for none)
+      --plate <%>         share of the plate reverb Tôle on the vocals, set to the tempo
+                          (15 by default, 0 for none, 50 at most)
       --breaths <dB>      how far the fader of a voice comes down on its breaths, which stay in
                           the take (6 by default, 0 to leave them to Épure)
       --reference <f>     a song whose mix you like, to hold yours against: a file (WAV, or
@@ -287,13 +291,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     )
                 })?);
             }
-            "--align" | "--amount" | "--tune" | "--ride-depth" | "--tight" => {
+            "--align" | "--amount" | "--tune" | "--ride-depth" | "--tight" | "--plate" => {
                 let share = number(arg, value(arg)?)? / 100.0;
                 let (slot, most, least) = match arg.as_str() {
                     "--align" => (&mut parsed.align, 1.0, 0.0),
                     "--amount" => (&mut parsed.options.amount, regie::chain::MOST, 0.0),
                     "--tune" => (&mut parsed.options.tune, 1.0, 0.0),
                     "--tight" => (&mut parsed.options.tight, 1.0, 0.0),
+                    "--plate" => (&mut parsed.options.plate, 0.5, 0.0),
                     _ => (&mut parsed.options.ride_depth, 2.0, 0.5),
                 };
                 if !(least..=most).contains(&share) {
