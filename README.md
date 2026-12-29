@@ -197,6 +197,17 @@ Each step of the treatment of a track (timing, tuning, cleaning, compression, pl
 on the master are kept in memory: changing a setting only redoes what depends on it. On a project
 of two four-minute tracks, the first mix takes some twenty seconds, a mix "without the plate" six.
 
+### Playing with the hand on the strings
+
+A guitar whose thumb beats the time on the strings, a slapped bass: short blows, ten to twenty
+decibels above the notes, and uneven. The usual compressor, slow, lets them through and pulls
+down the notes that follow. Régie counts these blows; if there are some (at least thirty a
+minute, 8 dB above the notes, 3 dB between a loud blow and a usual one), Relief is set another
+way: reading the peaks, 3 ms ahead, an attack of 0.5 ms, a release of 60 ms, a ratio of 6:1, its
+threshold on a usual blow. The usual blows and the notes stay as played, the blows that are too
+loud are brought near the others. As they were what set the peak of the mix, the whole mix gains
+loudness, and the tape on the master is driven less.
+
 ## The master: Bobine
 
 The whole mix goes through Bobine, the tape machine, put and set on the master of the project

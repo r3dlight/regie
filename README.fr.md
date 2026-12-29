@@ -212,6 +212,17 @@ bande du master sont gardées en mémoire : changer un réglage ne refait que ce
 un projet de deux pistes de quatre minutes, le premier mix prend une vingtaine de secondes, un
 mix « sans la plaque » six.
 
+### Le jeu frappé
+
+Une guitare dont le pouce marque le temps sur les cordes, une basse slappée : des coups brefs,
+dix à vingt décibels au-dessus des notes, et inégaux. Le compresseur habituel, lent, les laisse
+passer et baisse les notes qui suivent. Régie compte ces coups ; s'il y en a (au moins trente par
+minute, 8 dB au-dessus des notes, 3 dB d'écart entre un coup fort et un coup ordinaire), Relief
+est posé autrement : lecture des crêtes, 3 ms d'avance, attaque de 0,5 ms, retour en 60 ms, taux
+6:1, seuil sur un coup ordinaire. Les coups ordinaires et les notes restent tels que joués, les
+coups trop forts sont ramenés près des autres. Comme ce sont eux qui fixaient la crête du mix,
+tout le mix y gagne en volume, et la bande du master est moins poussée.
+
 ## Le master : Bobine
 
 Le mix entier passe par Bobine, la machine à bande, posée et réglée sur le master du projet

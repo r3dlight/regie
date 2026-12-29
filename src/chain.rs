@@ -254,6 +254,15 @@ pub enum Summary {
         reduction_db: f64,
         makeup_db: f64,
     },
+    /// Relief set fast on the blows of a hand: how many there are, and where the loud ones
+    /// peaked and peak now, in dBFS.
+    Tamed {
+        taps: usize,
+        threshold_db: f64,
+        ratio: f64,
+        loud_db: f64,
+        tamed_db: f64,
+    },
 }
 
 /// A plugin on a track, set.
@@ -351,6 +360,112 @@ pub fn master(_audio: &mut Audio, _master: Master, _peak_db: f64) -> Option<Devi
 
 /// Whether the plugins are built in.
 pub const AVAILABLE: bool = cfg!(feature = "plugins");
+
+/// The blows of a hand on an instrument, as when the thumb beats the time on a guitar: short
+/// spikes that stand far above the notes around them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taps {
+    /// Where each blow peaks, in frames.
+    pub at: Vec<usize>,
+    pub per_minute: f64,
+    /// The peak of a usual blow (the median) and of a loud one (nine in ten are under), dBFS.
+    pub usual_db: f64,
+    pub loud_db: f64,
+    /// How far a usual blow stands above the notes that follow it, in decibels.
+    pub over_db: f64,
+}
+
+/// A blow is twice as high as anything in the 30 ms before it.
+const TAP_RISE: f32 = 2.0;
+/// Quieter spikes than this are not blows, whatever stands around them (−20 dBFS).
+const TAP_LEAST: f32 = 0.1;
+/// Blows at least this often, this far above the notes and this uneven make a track played
+/// with them: under that, the usual compressor does. Choices.
+const TAPS_PER_MINUTE: f64 = 30.0;
+const TAPS_OVER_DB: f64 = 8.0;
+const TAPS_UNEVEN_DB: f64 = 3.0;
+
+/// The highest sample of each millisecond.
+fn crests(channels: &[Vec<f32>], rate: u32) -> Vec<f32> {
+    let width = (rate as usize / 1000).max(1);
+    let frames = channels.first().map_or(0, Vec::len);
+    (0..frames / width)
+        .map(|n| {
+            channels
+                .iter()
+                .flat_map(|channel| &channel[n * width..(n + 1) * width])
+                .fold(0.0f32, |top, x| top.max(x.abs()))
+        })
+        .collect()
+}
+
+/// The peak around each of these blows, in dBFS, a little before to a little after: what treats
+/// them may move them by a few milliseconds.
+fn tap_peaks(channels: &[Vec<f32>], rate: u32, at: &[usize]) -> Vec<f64> {
+    let (crests, width) = (crests(channels, rate), (rate as usize / 1000).max(1));
+    at.iter()
+        .map(|frame| {
+            let n = frame / width;
+            let top = crests[n.saturating_sub(5)..(n + 20).min(crests.len())]
+                .iter()
+                .fold(0.0f32, |top, x| top.max(*x));
+            20.0 * (top.max(1e-9) as f64).log10()
+        })
+        .collect()
+}
+
+fn part(values: &[f64], share: f64) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted[((sorted.len() - 1) as f64 * share) as usize]
+}
+
+/// The blows of a hand in this sound, if it is played with them; `None` otherwise.
+pub fn taps(audio: &Audio) -> Option<Taps> {
+    let crests = crests(&audio.channels, audio.rate);
+    let width = (audio.rate as usize / 1000).max(1);
+    let mut found = Vec::new();
+    let mut n = 40;
+    while n + 200 < crests.len() {
+        let before = crests[n - 35..n - 3].iter().fold(0.0f32, |top, x| top.max(*x));
+        if crests[n] > TAP_LEAST && crests[n] > TAP_RISE * before {
+            let top = (n..n + 15)
+                .max_by(|a, b| crests[*a].total_cmp(&crests[*b]))
+                .unwrap_or(n);
+            found.push(top);
+            n = top + 80;
+        } else {
+            n += 1;
+        }
+    }
+    if found.len() < 8 {
+        return None;
+    }
+    let level = |x: f64| 20.0 * x.max(1e-9).log10();
+    let peaks: Vec<f64> = found.iter().map(|n| level(crests[*n] as f64)).collect();
+    // The notes that follow a blow: from 30 to 180 ms after it.
+    let over: Vec<f64> = found
+        .iter()
+        .zip(&peaks)
+        .map(|(n, peak)| {
+            let body = &audio.channels[0][(n + 30) * width..(n + 180) * width];
+            let power = body.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>() / body.len() as f64;
+            peak - level(power.sqrt())
+        })
+        .collect();
+    let minutes = audio.frames() as f64 / audio.rate as f64 / 60.0;
+    let taps = Taps {
+        at: found.iter().map(|n| n * width).collect(),
+        per_minute: found.len() as f64 / minutes,
+        usual_db: part(&peaks, 0.5),
+        loud_db: part(&peaks, 0.9),
+        over_db: part(&over, 0.5),
+    };
+    (taps.per_minute >= TAPS_PER_MINUTE
+        && taps.over_db >= TAPS_OVER_DB
+        && taps.loud_db - taps.usual_db >= TAPS_UNEVEN_DB)
+        .then_some(taps)
+}
 
 /// How wide the level of a sound ranges while it plays, in decibels: from what it is above nine
 /// tenths of the time to what it is above one tenth, read over 300 ms.
@@ -493,7 +608,16 @@ pub fn voice(
 #[cfg(feature = "plugins")]
 pub fn instrument(audio: &mut Audio, mut id: u64, role: Role) -> Treatment {
     let mut devices = Vec::new();
-    if let Some((least, squeeze)) = need(role) {
+    // A track played with blows of the hand gets a compressor for them, in place of the usual
+    // one, which lets them through and pulls down the notes that follow.
+    let tamed: Option<Device> = need(role).and_then(|_| {
+        step(audio, &mut id, "taps", String::new(), |audio| {
+            taps(audio).and_then(|taps| real::tame(audio, &taps))
+        })
+    });
+    if let Some(device) = tamed {
+        devices.push(device);
+    } else if let Some((least, squeeze)) = need(role) {
         devices.extend(step(
             audio,
             &mut id,
@@ -1363,7 +1487,53 @@ mod real {
         for (channel, after) in audio.channels.iter_mut().zip(after) {
             *channel = after.into_iter().map(|x| x * gain).collect();
         }
-        let values = params(&[
+        Some(Device {
+            id: "org.r3dlight.relief",
+            name: "Relief",
+            preset: preset("org.r3dlight.relief", relief_values(&settings), Map::new(), false),
+            summary: Summary::Compressed {
+                reading: squeeze.reading,
+                threshold_db: settings.threshold_db,
+                ratio: settings.ratio,
+                reduction_db,
+                makeup_db: settings.makeup_db,
+            },
+        })
+    }
+
+    /// Relief on the blows of a hand: it reads the peaks, a few milliseconds ahead, and is as
+    /// fast as they are. Its threshold sits on a usual blow, so that those are left as played
+    /// and the louder ones are brought near them; the notes between are not touched.
+    pub fn tame(audio: &mut Audio, taps: &super::Taps) -> Option<Device> {
+        let settings = Compression {
+            style: Law::Clean,
+            threshold_db: (taps.usual_db * 2.0).floor() / 2.0,
+            ratio: 6.0,
+            knee_db: 3.0,
+            attack_ms: 0.5,
+            release_ms: 60.0,
+            lookahead_ms: 3.0,
+            sidechain_hz: 100.0,
+            ..Compression::default()
+        };
+        compressed(&mut audio.channels, audio.rate, &settings);
+        let tamed = super::tap_peaks(&audio.channels, audio.rate, &taps.at);
+        Some(Device {
+            id: "org.r3dlight.relief",
+            name: "Relief",
+            preset: preset("org.r3dlight.relief", relief_values(&settings), Map::new(), false),
+            summary: Summary::Tamed {
+                taps: taps.at.len(),
+                threshold_db: settings.threshold_db,
+                ratio: settings.ratio,
+                loud_db: taps.loud_db,
+                tamed_db: super::part(&tamed, 0.9),
+            },
+        })
+    }
+
+    fn relief_values(settings: &Compression) -> Map<String, Value> {
+        params(&[
             ("style", json!({ "i32": settings.style as i32 })),
             ("threshold", float(settings.threshold_db)),
             ("ratio", float(settings.ratio)),
@@ -1380,19 +1550,7 @@ mod real {
             ("mix", float(settings.mix)),
             ("delta", switch(false)),
             ("bypass", switch(false)),
-        ]);
-        Some(Device {
-            id: "org.r3dlight.relief",
-            name: "Relief",
-            preset: preset("org.r3dlight.relief", values, Map::new(), false),
-            summary: Summary::Compressed {
-                reading: squeeze.reading,
-                threshold_db: settings.threshold_db,
-                ratio: settings.ratio,
-                reduction_db,
-                makeup_db: settings.makeup_db,
-            },
-        })
+        ])
     }
 
     #[cfg(test)]
@@ -1713,6 +1871,49 @@ mod real {
             // A steady note keeps all of the little it has, and a short one is not judged.
             assert_eq!(kept(wobble(&wave(5.5, 5.0), per_second).unwrap()), 1.0);
             assert!(wobble(&wave(5.5, 40.0)[..40], per_second).is_none());
+        }
+
+        #[test]
+        fn the_blows_of_a_hand_are_found_and_the_loud_ones_brought_near_the_others() {
+            let rate = 48_000u32;
+            let frames = 20 * rate as usize;
+            let note = |index: usize| 0.05 * (std::f32::consts::TAU * 196.0 * index as f32 / rate as f32).sin();
+            let plain = Audio {
+                channels: vec![(0..frames).map(note).collect()],
+                rate,
+            };
+            assert_eq!(super::super::taps(&plain), None);
+            // Two blows a second, 10 ms of a decaying thump; one in four is three times as high.
+            let mut struck = plain.clone();
+            for blow in 1..39 {
+                let (start, height) = (blow * rate as usize / 2, if blow % 4 == 0 { 0.9 } else { 0.3 });
+                for index in 0..480 {
+                    let fade = (-(index as f32) / 120.0).exp();
+                    struck.channels[0][start + index] +=
+                        height * fade * (std::f32::consts::TAU * 900.0 * index as f32 / rate as f32).sin();
+                }
+            }
+            let taps = super::super::taps(&struck).expect("blows");
+            assert_eq!(taps.at.len(), 38);
+            assert!(taps.loud_db - taps.usual_db > 6.0, "{taps:?}");
+            let device = tame(&mut struck, &taps).expect("a compressor");
+            let Summary::Tamed {
+                loud_db,
+                tamed_db,
+                threshold_db,
+                ..
+            } = device.summary
+            else {
+                panic!("not the compressor of the blows");
+            };
+            assert!(tamed_db < loud_db - 4.0, "{loud_db} → {tamed_db}");
+            // A usual blow is left as played, and so are the notes.
+            let after = super::super::tap_peaks(&struck.channels, rate, &taps.at);
+            assert!((super::super::part(&after, 0.5) - taps.usual_db).abs() < 1.5);
+            assert!(threshold_db <= taps.usual_db);
+            let quiet = &struck.channels[0][rate as usize / 4 + 4800..rate as usize / 4 + 9600];
+            let top = quiet.iter().fold(0.0f32, |top, x| top.max(x.abs()));
+            assert!((top - 0.05).abs() < 0.005, "{top}");
         }
 
         #[test]

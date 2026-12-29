@@ -554,6 +554,28 @@ pub fn device(lang: Lang, device: &Device) -> String {
             lang.pick("dosage", "mix"),
             percent(*mix)
         ),
+        Summary::Tamed {
+            taps,
+            threshold_db,
+            ratio,
+            loud_db,
+            tamed_db,
+        } => format!(
+            "Relief : {}, {} {} dB, {} {}:1 : {taps} {}, {} {} {} {} dBFS",
+            lang.pick(
+                "Net, rapide, pour le jeu frappé",
+                "Clean, fast, for the hand played on the strings"
+            ),
+            lang.pick("seuil", "threshold"),
+            lang.signed(*threshold_db),
+            lang.pick("taux", "ratio"),
+            lang.plain(*ratio),
+            lang.pick("coups de la main", "blows of the hand"),
+            lang.pick("les plus forts ramenés de", "the loud ones brought from"),
+            lang.signed(*loud_db),
+            lang.pick("à", "to"),
+            lang.signed(*tamed_db),
+        ),
         Summary::Compressed {
             reading,
             threshold_db,
