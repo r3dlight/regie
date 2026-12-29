@@ -2,6 +2,8 @@
 
 *English · [Français](README.fr.md)*
 
+![Régie](docs/regie.en.png)
+
 A tool for Linux, with a window and a command line, that **reads the stems of a song and proposes a mix**: a fader and a
 pan for every track, high-pass filters, a few cuts that make room for the vocal, and fader moves
 that hold the vocal against what plays behind it. It writes the result as a **DAWproject** file,
@@ -14,23 +16,21 @@ mixing, and leaves the taste to the person who mixes.
 
 ## Project status
 
-Régie is new. What has been verified so far:
+Régie is young, and the work of one person with one song at hand. What has been verified so far:
 
-- By the automated tests (65): the loudness measure against the test signal of EBU Tech 3341 and
+- By the automated tests (91): the loudness measure against the test signal of EBU Tech 3341 and
   the coefficients printed in ITU-R BS.1770, the filters, the reading of WAV files, the archive,
   the decisions on a synthetic song of nine tracks, the timing of vocals on synthetic syllables,
-  and the sound through Tessiture, Épure and Relief with the state written for each.
-- The project file validates against the XML schema of DAWproject 1.0 (`xmllint`), and its archive
-  is read by `unzip` and by Python.
-- The window was checked on screen captures in both languages, never by a person using it.
-- **It has never been opened in Bitwig Studio, nor in any other host.** In particular, whether the
-  host loads the plugins with the state written for them, and plays the pieces of a cut vocal
-  with their fades, is not known yet.
-- The layout of the file
-  follows the example of the specification and what another converter writes for Bitwig, but
-  whether the host reads the equaliser bands, and how it draws the automation, is not known yet.
-- **It has only been run on a synthetic song**, made by the tool itself (`--demo`). No real
-  multitrack went through it, and nobody listened to what it proposes.
+  and the sound through the five plugins with the state written for each.
+- The project file validates against the XML schema of DAWproject 1.0 (`xmllint`).
+- **In Bitwig Studio, on one real song** (a guitar and a vocal): the project opens, the plugins
+  load with their state, the cut vocal plays with its fades, and a saved Bitwig project is
+  mixed again beside the original, which is never written over.
+- **Measured but not yet judged by ear**: the plate reverb, the fader dips on breaths, the
+  steadying of a shaky voice, the tape on the master, the compressor for a hand played on the
+  strings, the proposals drawn from a reference song.
+- **No large session went through it yet**: nothing with real drums, a bass and many tracks.
+- The window was checked on screen captures in both languages.
 
 ## Use
 
@@ -252,7 +252,7 @@ stretch has never been tuned by ear.
 
 ## Plugins, set
 
-Régie links the code of **Tessiture, Épure and Relief** themselves. The sound of a track goes
+Régie links the code of **Tessiture, Épure, Relief, Tôle and Bobine** themselves. The sound of a track goes
 through them here, with the settings that are then written to the project as CLAP plugins with
 their state: what is measured and played back in the window is what they do. In the host they
 open on those settings, to adjust or to switch off.
@@ -337,13 +337,22 @@ Reverb…), only that of plugins: on the tracks left alone they come back with d
 
 Requirements: a recent [Rust](https://rustup.rs) (it is built with 1.100; the command line alone,
 `--no-default-features`, builds with 1.88), the development files of ALSA, X11 and
-OpenGL that the plugins themselves need, and **the sources of Tessiture, Épure and Relief in
-folders beside this one** (`../tessiture`, `../epure`, `../relief`). Without them, build with
-`--no-default-features --features gui`: no plugin is then run or written.
+OpenGL that the plugins themselves need, and **the sources of the five plugins in folders beside
+this one** (`../tessiture`, `../epure`, `../relief`, `../tole`, `../bobine`): Régie runs their
+code. Without them, build with `--no-default-features --features gui`: no plugin is then run or
+written.
 
 ```sh
+mkdir plugins && cd plugins
+for name in tessiture epure relief tole bobine regie; do
+    git clone https://github.com/r3dlight/$name.git
+done
+cd regie
 packaging/install.sh          # `regie` and `regie-gui` in ~/.cargo/bin, and a launcher in the menu
 ```
+
+For the host to load them from the project, the plugins themselves are installed as CLAP, each
+from its own folder (see its README).
 
 ## Development
 

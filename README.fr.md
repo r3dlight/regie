@@ -2,6 +2,8 @@
 
 *[English](README.md) · Français*
 
+![Régie](docs/regie.fr.png)
+
 Un outil pour Linux, avec une fenêtre et une ligne de commande, qui **lit les pistes d'un morceau
 et propose un mix** :
 un fader et un panoramique pour chaque piste, des coupe-bas, quelques coupes qui dégagent la voix,
@@ -15,25 +17,24 @@ mixage, et laisse le goût à la personne qui mixe.
 
 ## État du projet
 
-Régie est tout neuf. Ce qui a été vérifié à ce jour :
+Régie est jeune, et c'est le travail d'une personne avec un morceau sous la main. Ce qui a été
+vérifié à ce jour :
 
-- Par les tests automatiques (65) : la mesure du volume perçu sur le signal d'essai de l'EBU
+- Par les tests automatiques (91) : la mesure du volume perçu sur le signal d'essai de l'EBU
   Tech 3341 et les coefficients imprimés dans l'UIT-R BS.1770, les filtres, la lecture des
   fichiers WAV, l'archive, les décisions sur un morceau synthétique de neuf pistes, le calage
-  des voix sur des syllabes synthétiques, et le son à travers Tessiture, Épure et Relief avec
-  l'état écrit pour chacun.
-- Le fichier de projet est valide selon le schéma XML de DAWproject 1.0 (`xmllint`), et son
-  archive est lue par `unzip` et par Python.
-- La fenêtre a été vérifiée sur des captures d'écran dans les deux langues, jamais par une
-  personne qui s'en sert.
-- **Il n'a jamais été ouvert dans Bitwig Studio, ni dans aucun autre hôte.** En particulier, on
-  ne sait pas encore si l'hôte charge les plugins avec l'état écrit pour eux, ni s'il joue les
-  morceaux d'une voix coupée avec leurs fondus. La disposition du
-  fichier suit l'exemple de la spécification et ce qu'un autre convertisseur écrit pour Bitwig,
-  mais on ne sait pas encore si l'hôte lit les bandes de l'égaliseur, ni comment il dessine
-  l'automation.
-- **Il n'a tourné que sur un morceau synthétique**, fabriqué par l'outil lui-même (`--demo`).
-  Aucun vrai multipiste n'y est passé, et personne n'a écouté ce qu'il propose.
+  des voix sur des syllabes synthétiques, et le son à travers les cinq plugins avec l'état écrit
+  pour chacun.
+- Le fichier de projet est valide selon le schéma XML de DAWproject 1.0 (`xmllint`).
+- **Dans Bitwig Studio, sur un vrai morceau** (une guitare et une voix) : le projet s'ouvre, les
+  plugins se chargent avec leur état, la voix coupée joue avec ses fondus, et un projet Bitwig
+  enregistré est mixé de nouveau à côté de l'original, qui n'est jamais écrasé.
+- **Mesuré mais pas encore jugé à l'oreille** : la réverbe à plaque, la baisse du fader sur les
+  respirations, la stabilisation d'une voix tremblante, la bande sur le master, le compresseur
+  du jeu frappé, les propositions tirées d'un morceau de référence.
+- **Aucune grosse session n'y est encore passée** : rien avec une vraie batterie, une basse et
+  beaucoup de pistes.
+- La fenêtre a été vérifiée sur des captures d'écran dans les deux langues.
 
 ## Utilisation
 
@@ -267,7 +268,7 @@ est laissé tel quel. Cet étirement n'a jamais été réglé à l'oreille.
 
 ## Les plugins, réglés
 
-Régie lie le code de **Tessiture, Épure et Relief** eux-mêmes. Le son d'une piste passe par eux
+Régie lie le code de **Tessiture, Épure, Relief, Tôle et Bobine** eux-mêmes. Le son d'une piste passe par eux
 ici, avec les réglages qui sont ensuite écrits dans le projet comme plugins CLAP avec leur état :
 ce qui est mesuré et rejoué dans la fenêtre est ce qu'ils font. Dans l'hôte, ils s'ouvrent sur ces
 réglages, à ajuster ou à couper.
@@ -359,14 +360,22 @@ réglages par défaut.
 
 Il faut un [Rust](https://rustup.rs) récent (il est compilé avec la 1.100 ; la ligne de commande
 seule, `--no-default-features`, se compile avec la 1.88), les fichiers de développement d'ALSA, de
-X11 et d'OpenGL que demandent les plugins eux-mêmes, et **les sources de Tessiture, d'Épure et de
-Relief dans des dossiers à côté de celui-ci** (`../tessiture`, `../epure`, `../relief`). Sans
-eux, compilez avec `--no-default-features --features gui` : aucun plugin n'est alors lancé ni
-écrit.
+X11 et d'OpenGL que demandent les plugins eux-mêmes, et **les sources des cinq plugins dans des
+dossiers à côté de celui-ci** (`../tessiture`, `../epure`, `../relief`, `../tole`, `../bobine`) :
+Régie fait tourner leur code. Sans eux, compilez avec `--no-default-features --features gui` :
+aucun plugin n'est alors lancé ni écrit.
 
 ```sh
+mkdir plugins && cd plugins
+for name in tessiture epure relief tole bobine regie; do
+    git clone https://github.com/r3dlight/$name.git
+done
+cd regie
 packaging/install.sh          # `regie` et `regie-gui` dans ~/.cargo/bin, et un lanceur dans le menu
 ```
+
+Pour que l'hôte les charge depuis le projet, les plugins eux-mêmes s'installent en CLAP, chacun
+depuis son dossier (voir son README).
 
 ## Développement
 
