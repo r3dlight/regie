@@ -15,6 +15,7 @@ pub mod roles;
 pub mod session;
 pub mod spectrum;
 pub mod stretch;
+pub mod twins;
 pub mod wav;
 pub mod xml;
 pub mod zip;

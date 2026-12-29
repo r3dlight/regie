@@ -619,7 +619,7 @@ pub fn voice(
 
 /// Puts a compressor on an instrument if its level ranges widely enough to need one.
 #[cfg(feature = "plugins")]
-pub fn instrument(audio: &mut Audio, mut id: u64, role: Role) -> Treatment {
+pub fn instrument(audio: &mut Audio, mut id: u64, role: Role, plate: f64, bpm: f64) -> Treatment {
     let mut devices = Vec::new();
     // A track played with blows of the hand gets a compressor for them, in place of the usual
     // one, which lets them through and pulls down the notes that follow.
@@ -643,6 +643,11 @@ pub fn instrument(audio: &mut Audio, mut id: u64, role: Role) -> Treatment {
             },
         ));
     }
+    if plate > 0.0 {
+        devices.extend(step(audio, &mut id, "plate", format!("{plate} {bpm}"), |audio| {
+            real::reverb(audio, plate, &[], bpm)
+        }));
+    }
     Treatment {
         devices,
         tone: Vec::new(),
@@ -653,7 +658,7 @@ pub fn instrument(audio: &mut Audio, mut id: u64, role: Role) -> Treatment {
 
 /// Without the plugins, an instrument is left as it is.
 #[cfg(not(feature = "plugins"))]
-pub fn instrument(_audio: &mut Audio, _id: u64, _role: Role) -> Treatment {
+pub fn instrument(_audio: &mut Audio, _id: u64, _role: Role, _plate: f64, _bpm: f64) -> Treatment {
     Treatment::default()
 }
 

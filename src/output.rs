@@ -4,7 +4,6 @@ use crate::chain::Summary;
 use crate::dawproject;
 use crate::mix::Mix;
 use crate::report::{self, Lang};
-use crate::stretch;
 use crate::wav;
 use std::path::{Path, PathBuf};
 
@@ -33,7 +32,11 @@ pub fn default_folder(first_stem: &Path) -> PathBuf {
 pub fn timed(mix: &Mix, folder: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut written: Vec<(PathBuf, PathBuf)> = Vec::new();
     for track in &mix.tracks {
-        let Some(map) = track.timed.as_ref().filter(|_| track.loudness.is_some()) else {
+        if track.loudness.is_none() {
+            continue;
+        }
+        let Some(audio) = crate::mix::placed(track).map_err(|error| format!("{} : {error:?}", track.path.display()))?
+        else {
             continue;
         };
         std::fs::create_dir_all(folder).map_err(|error| failed(folder, error))?;
@@ -48,8 +51,6 @@ pub fn timed(mix: &Mix, folder: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String
             path = folder.join(format!("{stem} ({number}).wav"));
             number += 1;
         }
-        let mut audio = wav::read(&track.path).map_err(|error| format!("{} : {error:?}", track.path.display()))?;
-        audio.channels = stretch::render(&audio.channels, audio.rate, map);
         wav::write(&path, &audio).map_err(|error| failed(&path, error))?;
         written.push((track.path.clone(), path));
     }

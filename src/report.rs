@@ -559,10 +559,7 @@ pub fn device(lang: Lang, device: &Device) -> String {
                     ", {} {} {} ({} {})",
                     lang.pick("ramené jusqu'à", "brought down to"),
                     percent(least),
-                    lang.pick(
-                        "là où rien ne joue derrière la voix",
-                        "where nothing plays behind the voice"
-                    ),
+                    lang.pick("là où rien ne joue derrière", "where nothing plays behind"),
                     moves.len(),
                     lang.pick("points d'automation", "automation points")
                 ),
@@ -747,9 +744,72 @@ pub fn timing(lang: Lang, track: &Track) -> Option<String> {
     })
 }
 
+/// What was done to a track that is one of two microphones on one instrument, in a line.
+pub fn twin(lang: Lang, track: &Track) -> Option<String> {
+    let twin = track.twin.as_ref()?;
+    let ms = |samples: usize| lang.number(format!("{:.2}", samples as f64 * 1000.0 / track.rate as f64));
+    let what = match (twin.advance, twin.inverted, twin.other) {
+        (0, false, (0, false)) => lang
+            .pick(
+                "leurs ondes se ressemblent trop peu pour caler l'une sur l'autre, laissées telles quelles",
+                "their waves are too unlike to set one against the other, left as they are",
+            )
+            .to_owned(),
+        (0, false, _) => lang
+            .pick(
+                "c'est sur elle que l'autre est calée",
+                "the other one is set against it",
+            )
+            .to_owned(),
+        (late, inverted, _) => {
+            let mut done = Vec::new();
+            if late > 0 {
+                done.push(format!(
+                    "{} {} ms{}",
+                    lang.pick("en retard de", "late by"),
+                    ms(late),
+                    lang.pick(", avancée d'autant", ", moved earlier by as much")
+                ));
+            }
+            if inverted {
+                done.push(
+                    lang.pick(
+                        "polarité inversée, remise à l'endroit",
+                        "polarity inverted, turned back over",
+                    )
+                    .to_owned(),
+                );
+            }
+            format!(
+                "{} ({} {})",
+                done.join(lang.pick(" ; ", "; ")),
+                lang.pick(
+                    "les deux ondes se ressemblent alors à",
+                    "the two waves are then alike by"
+                ),
+                lang.number(format!("{:.2}", twin.found.wave.abs()))
+            )
+        }
+    };
+    Some(format!(
+        "{} « {} » : {}. {}",
+        lang.pick(
+            "Deux micros sur le même jeu, avec",
+            "Two microphones on one performance, with"
+        ),
+        twin.name,
+        what,
+        lang.pick(
+            "Étirées ensemble, un seul suivi de fader, une de chaque côté",
+            "Stretched together, one fader ride, one on each side"
+        )
+    ))
+}
+
 /// Everything done to a track before the faders: its timing, then its plugins in order.
 pub fn treatment(lang: Lang, track: &Track) -> Vec<String> {
-    let mut lines: Vec<String> = timing(lang, track).into_iter().collect();
+    let mut lines: Vec<String> = twin(lang, track).into_iter().collect();
+    lines.extend(timing(lang, track));
     lines.extend(takes(lang, track));
     lines.extend(breaths(lang, track));
     lines.extend(shake(lang, track));

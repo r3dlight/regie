@@ -17,6 +17,7 @@ use crate::loudness::{self, lufs, Measure};
 use crate::roles::Role;
 use crate::spectrum::{self, db, BANDS};
 use crate::stretch::{self, Map};
+use crate::twins;
 use crate::wav::{self, Audio, WavError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -252,6 +253,21 @@ impl Rules {
     /// Width of these cuts: the Q of 2 of Hafezi and Reiss ("Autonomous multitrack equalization
     /// based on masking reduction", JAES, 2015).
     pub const CUT_Q: f64 = 2.0;
+    /// Where an instrument drones: between these frequencies, a band that stands more than
+    /// [`Rules::HUMP`] decibels above the slope of the track's own spectrum (the line through
+    /// its bands from 100 Hz to 4 kHz) is cut by half of what it stands out by,
+    /// [`Rules::HUMP_MOST`] at most, over the octave it fills. Choices, from an acoustic guitar
+    /// played with the thumb on the strings, whose 220 Hz stood 6 dB out.
+    pub const HUMP_BAND: (f64, f64) = (150.0, 350.0);
+    pub const HUMP: f64 = 4.0;
+    pub const HUMP_MOST: f64 = 4.0;
+    pub const HUMP_Q: f64 = 1.4;
+    /// The spectrum must keep to its slope within this, in decibels, outside that range: the
+    /// guitar did within 3, and a sound made of a few notes does not within 7. A choice.
+    pub const HUMP_SCATTER: f64 = 5.0;
+    /// Where the two microphones of one instrument go, either side of the middle. A choice:
+    /// wide enough to open the instrument, not so wide that it leaves a hole in the middle.
+    pub const TWINS: f64 = 0.5;
 
     /// How far the fader of the lead vocal may move either way, in decibels. Vocals are "kept at
     /// a constant loudness differential to the backing elements" (Pestana and Reiss), who found
@@ -378,6 +394,203 @@ pub enum Remark {
     Leans(f64),
 }
 
+/// The other microphone, for a track that is one of two on one performance, and what was done
+/// to set the two against each other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Twin {
+    /// The file and the name of the other track.
+    pub with: PathBuf,
+    pub name: String,
+    /// The first of the two in the order of the tracks: it goes to the left.
+    pub first: bool,
+    /// What this track was moved earlier by, in samples, and whether it was turned over.
+    pub advance: usize,
+    pub inverted: bool,
+    /// The same for the other track.
+    pub other: (usize, bool),
+    pub found: twins::Found,
+}
+
+impl Twin {
+    fn moved(&self) -> bool {
+        self.advance > 0 || self.inverted
+    }
+}
+
+/// Moves a sound earlier and turns it over, as its twin asks.
+fn set_against(audio: &mut Audio, advance: usize, inverted: bool) {
+    for channel in &mut audio.channels {
+        let frames = channel.len();
+        channel.drain(..advance.min(frames));
+        channel.resize(frames, 0.0);
+        if inverted {
+            for sample in channel.iter_mut() {
+                *sample = -*sample;
+            }
+        }
+    }
+}
+
+/// A sound brought back to the grid. With a twin, the two are stretched as one sound: stretched
+/// each for itself, they would be cut at different places and no longer add up.
+fn stretched(audio: &Audio, twin: Option<&Twin>, map: &Map) -> Vec<Vec<f32>> {
+    let Some((twin, mut other)) = twin.and_then(|twin| load(&twin.with).ok().map(|other| (twin, other))) else {
+        return stretch::render(&audio.channels, audio.rate, map);
+    };
+    set_against(&mut other, twin.other.0, twin.other.1);
+    let own = audio.channels.len();
+    let mut all = audio.channels.clone();
+    if twin.first {
+        all.extend(other.channels);
+    } else {
+        all.splice(0..0, other.channels);
+    }
+    let mut out = stretch::render(&all, audio.rate, map);
+    if twin.first {
+        out.truncate(own);
+    } else {
+        out.drain(..out.len() - own);
+    }
+    for channel in &mut out {
+        channel.resize(audio.frames(), 0.0);
+    }
+    out
+}
+
+/// The sound of a track as the project plays it before the plugins, where that is not its file:
+/// set against its twin, and brought back to the grid.
+pub fn placed(track: &Track) -> Result<Option<Audio>, MixError> {
+    let moved = track.twin.as_ref().is_some_and(Twin::moved);
+    if track.timed.is_none() && !moved {
+        return Ok(None);
+    }
+    let mut audio = load(&track.path)?;
+    if let Some(twin) = &track.twin {
+        set_against(&mut audio, twin.advance, twin.inverted);
+    }
+    if let Some(map) = &track.timed {
+        audio.channels = stretched(&audio, track.twin.as_ref(), map);
+    }
+    Ok(Some(audio))
+}
+
+/// Finds the tracks that are two microphones on one performance, and says how each is set
+/// against the other: the later one is moved earlier, and turned over if it is the other way up.
+fn pair_up(tracks: &mut [Track]) -> Result<(), MixError> {
+    let able: Vec<usize> = (0..tracks.len())
+        .filter(|&index| tracks[index].sounds() && !matches!(tracks[index].role, Role::Lead | Role::Backing))
+        .collect();
+    let together = |a: &Track, b: &Track| a.role == b.role && (a.seconds - b.seconds).abs() < 0.5;
+    let wanted: Vec<usize> = able
+        .iter()
+        .copied()
+        .filter(|&index| {
+            able.iter()
+                .any(|&other| other != index && together(&tracks[index], &tracks[other]))
+        })
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let sounds = in_parallel(&wanted, |&index| {
+        load(&tracks[index].path).map(|audio| align::mono(&audio.channels))
+    });
+    let sounds: Vec<Vec<f32>> = sounds.into_iter().collect::<Result<_, _>>()?;
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for a in 0..wanted.len() {
+        for b in a + 1..wanted.len() {
+            if together(&tracks[wanted[a]], &tracks[wanted[b]]) {
+                pairs.push((a, b));
+            }
+        }
+    }
+    let rate = tracks[wanted[0]].rate;
+    let mut found: Vec<((usize, usize), twins::Found)> = in_parallel(&pairs, |&(a, b)| {
+        twins::compare(&sounds[a], &sounds[b], rate).map(|found| ((wanted[a], wanted[b]), found))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    found.sort_by(|a, b| b.1.attacks.total_cmp(&a.1.attacks));
+    for ((first, second), found) in found {
+        if tracks[first].twin.is_some() || tracks[second].twin.is_some() {
+            continue;
+        }
+        let late = found.lag.unsigned_abs() as usize;
+        // The one that is late is the one moved, and turned over if one must be.
+        let (one, other) = if found.lag >= 0 {
+            ((0, false), (late, found.inverted))
+        } else {
+            ((late, found.inverted), (0, false))
+        };
+        for (index, with, is_first, own, theirs) in
+            [(first, second, true, one, other), (second, first, false, other, one)]
+        {
+            tracks[index].twin = Some(Twin {
+                with: tracks[with].path.clone(),
+                name: tracks[with].name.clone(),
+                first: is_first,
+                advance: own.0,
+                inverted: own.1,
+                other: theirs,
+                found,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// What an instrument has too much of where instruments drone, against the slope of its own
+/// spectrum: the cut that takes half of it away, if there is enough of it.
+fn hump(total: &[f64; BANDS], role: Role) -> Option<Band> {
+    if matches!(role, Role::Lead | Role::Backing | Role::Kick | Role::Bass) {
+        return None;
+    }
+    let line: Vec<(f64, f64)> = (0..BANDS)
+        .filter(|&band| (100.0..=4_000.0).contains(&spectrum::centre(band)) && total[band] > 0.0)
+        .map(|band| (spectrum::centre(band).log2(), db(total[band])))
+        .collect();
+    if line.len() < 8 {
+        return None;
+    }
+    let count = line.len() as f64;
+    let (mean_x, mean_y) = (
+        line.iter().map(|point| point.0).sum::<f64>() / count,
+        line.iter().map(|point| point.1).sum::<f64>() / count,
+    );
+    let slope = line.iter().map(|(x, y)| (x - mean_x) * (y - mean_y)).sum::<f64>()
+        / line.iter().map(|(x, _)| (x - mean_x).powi(2)).sum::<f64>().max(1e-9);
+    let over: Vec<(f64, f64)> = line
+        .iter()
+        .filter(|(x, _)| (Rules::HUMP_BAND.0.log2()..=Rules::HUMP_BAND.1.log2()).contains(x))
+        .map(|(x, y)| (*x, y - (mean_y + slope * (x - mean_x))))
+        .collect();
+    // The slope only says something of a sound that fills the range: a single note, or a drum,
+    // stands out of any line, and is not a drone.
+    let beside: Vec<f64> = line
+        .iter()
+        .filter(|(x, _)| !(Rules::HUMP_BAND.0.log2()..=Rules::HUMP_BAND.1.log2()).contains(x))
+        .map(|(x, y)| (y - (mean_y + slope * (x - mean_x))).powi(2))
+        .collect();
+    let scatter = (beside.iter().sum::<f64>() / beside.len().max(1) as f64).sqrt();
+    if scatter > Rules::HUMP_SCATTER {
+        return None;
+    }
+    let most = over.iter().map(|point| point.1).fold(f64::MIN, f64::max);
+    let cut = half(((most * 0.5).min(Rules::HUMP_MOST) * 2.0).floor() / 2.0);
+    if most < Rules::HUMP || cut < 1.0 {
+        return None;
+    }
+    // In the middle of the bands that stand out nearly as much.
+    let high: Vec<&(f64, f64)> = over.iter().filter(|point| point.1 >= most - 2.0).collect();
+    let middle = high.iter().map(|point| point.0).sum::<f64>() / high.len() as f64;
+    Some(Band::Bell {
+        frequency: (2f64.powf(middle) / 5.0).round() * 5.0,
+        q: Rules::HUMP_Q,
+        gain_db: -cut,
+    })
+}
+
 /// What was measured on a track and decided for it.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -405,6 +618,8 @@ pub struct Track {
     /// How the instrument was brought back to the grid, if it was: the project then plays the
     /// sound as this map gives it, see [`stretch::render`].
     pub timed: Option<Map>,
+    /// The other microphone of the instrument, if the track is one of two on one performance.
+    pub twin: Option<Twin>,
     /// Where the voice breathes, from and to in seconds: the fader comes down there.
     pub breaths: Vec<(f64, f64)>,
     /// What was found of a voice that shakes, and what was done about it.
@@ -655,6 +870,9 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
             bands.push(Band::HighPass { frequency });
         }
     }
+    if options.masking && loudness.is_some() {
+        bands.extend(hump(&total, role));
+    }
     if options.depth && loudness.is_some() && Rules::behind(role) > 0.0 {
         bands.push(Band::Shelf {
             frequency: Rules::DULL_ABOVE,
@@ -702,6 +920,7 @@ fn measured(source: &Source, options: &Options) -> Result<(Track, Audio), MixErr
         remarks,
         aligned: None,
         timed: None,
+        twin: None,
         breaths: Vec::new(),
         shake: None,
         joins: source.joins.clone(),
@@ -933,6 +1152,13 @@ fn thin_out(tracks: &mut [Track]) -> bool {
             .collect();
         if over <= 0.0 || bringing.len() < 2 {
             continue;
+        }
+        // Two microphones on one instrument do not pile up: they are that instrument.
+        if let [one, other] = bringing.as_slice() {
+            let (one, other) = (&tracks[sounding[*one]], &tracks[sounding[*other]]);
+            if one.twin.as_ref().is_some_and(|twin| twin.with == other.path) {
+                continue;
+            }
         }
         bringing.sort_by_key(|&n| standing(tracks[sounding[n]].role));
         let index = sounding[bringing[0]];
@@ -1248,12 +1474,27 @@ fn spread(tracks: &mut [Track], free: bool) {
             && track.narrow
             && Rules::width(track.role) > 0.0
             && low_share(track) < Rules::MOSTLY_LOW
+            && track.twin.is_none()
+    };
+    // The two microphones of one instrument go either side of the middle, unless one of them
+    // was put somewhere: their lows, set against each other, stay in the middle by themselves.
+    let asked: Vec<PathBuf> = tracks
+        .iter()
+        .filter(|track| track.given_pan.is_some())
+        .map(|track| track.path.clone())
+        .collect();
+    let seat = |track: &Track| {
+        track
+            .twin
+            .as_ref()
+            .filter(|twin| free && track.sounds() && track.given_pan.is_none() && !asked.contains(&twin.with))
+            .map(|twin| if twin.first { -Rules::TWINS } else { Rules::TWINS })
     };
     for track in tracks.iter_mut() {
-        track.pan = track.given_pan.unwrap_or(0.0);
+        track.pan = track.given_pan.or(seat(track)).unwrap_or(0.0);
         // What stays where it is weighs where it is heard: at the pan asked for, or where a wide
         // file leans by itself.
-        let stands = if track.given_pan.is_some() {
+        let stands = if track.given_pan.is_some() || seat(track).is_some() {
             track.pan
         } else {
             track.lean
@@ -1611,10 +1852,20 @@ fn plate_moves(tracks: &[Track], options: &Options) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn treated(track: &Track, options: &Options, grid: Option<&Grid>, plate: &[(f64, f64)]) -> Result<Track, MixError> {
+fn treated(
+    track: &Track,
+    options: &Options,
+    grid: Option<&Grid>,
+    plate: &[(f64, f64)],
+    alone: bool,
+) -> Result<Track, MixError> {
     let voice = matches!(track.role, Role::Lead | Role::Backing);
     let mut audio = load(&track.path)?;
     let mut track = track.clone();
+    let twin = track.twin.clone();
+    if let Some(twin) = &twin {
+        set_against(&mut audio, twin.advance, twin.inverted);
+    }
     // The timing is worked out once for a file, a grid and a setting; `id` then names the sound
     // as it stands, for the steps that follow.
     let id = cache::key(&(
@@ -1623,6 +1874,7 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>, plate: &[(f64,
         format!("{grid:?}"),
         options.align.to_bits(),
         options.tight.to_bits(),
+        format!("{twin:?}"),
     ));
     let timing = cache::kept(
         id,
@@ -1647,11 +1899,9 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>, plate: &[(f64,
                 let moved = aligned.moved().then(|| align::render(&audio.channels, &aligned));
                 (moved, Some(aligned), None)
             } else if let Some(map) = map.filter(|_| !voice) {
-                (
-                    Some(stretch::render(&audio.channels, audio.rate, &map)),
-                    None,
-                    Some(map),
-                )
+                (Some(stretched(&audio, twin.as_ref(), &map)), None, Some(map))
+            } else if twin.as_ref().is_some_and(Twin::moved) {
+                (Some(audio.channels.clone()), None, None)
             } else {
                 (None, None, None)
             }
@@ -1681,7 +1931,14 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>, plate: &[(f64,
                 options.warmth,
             )
         } else {
-            chain::instrument(&mut audio, id, track.role)
+            // An instrument that plays alone gets the plate a voice would have had, at the share
+            // a voice keeps with nothing behind it.
+            let plate = if alone {
+                options.plate * options.plate_alone
+            } else {
+                0.0
+            };
+            chain::instrument(&mut audio, id, track.role, plate, options.bpm)
         };
         changed |= !treatment.devices.is_empty() || !treatment.tone.is_empty();
         track.devices = treatment.devices;
@@ -1698,6 +1955,9 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>, plate: &[(f64,
         if let Some(frequency) = corner(&totals(&spectrum::bands(&raw, audio.rate)), track.role) {
             bands.push(Band::HighPass { frequency });
         }
+    }
+    if options.masking {
+        bands.extend(hump(&totals(&spectrum::bands(&raw, audio.rate)), track.role));
     }
     if options.depth && Rules::behind(track.role) > 0.0 {
         bands.push(Band::Shelf {
@@ -1812,6 +2072,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
             tracks.push(track);
         }
     }
+    pair_up(&mut tracks)?;
     lap("read and measured");
     // Second pass, if asked: the voices are put on the grid that the other tracks play on, and
     // each track goes through the plugins it needs. From here on the tracks are what comes out.
@@ -1822,8 +2083,19 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     if grid.is_some() || options.plugins {
         let sounding: Vec<usize> = (0..tracks.len()).filter(|&index| tracks[index].sounds()).collect();
         let plate = plate_moves(&tracks, options);
+        // One instrument and nothing else: a single track, or the two microphones on it.
+        let alone = match sounding.as_slice() {
+            [only] => !matches!(tracks[*only].role, Role::Lead | Role::Backing),
+            [one, other] => tracks[*one]
+                .twin
+                .as_ref()
+                .is_some_and(|twin| twin.with == tracks[*other].path),
+            _ => false,
+        };
         for chunk in sounding.chunks(std::thread::available_parallelism().map_or(2, |count| count.get())) {
-            let results = in_parallel(chunk, |&index| treated(&tracks[index], options, grid.as_ref(), &plate));
+            let results = in_parallel(chunk, |&index| {
+                treated(&tracks[index], options, grid.as_ref(), &plate, alone)
+            });
             for (&index, result) in chunk.iter().zip(results) {
                 tracks[index] = result?;
             }
@@ -1929,6 +2201,25 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
             track.volume_db += Rules::LEAD_OVER_BACKING - usual;
         }
     }
+    // The two microphones of one instrument move as one fader: each on its own, the instrument
+    // would wander between them.
+    for first in 0..tracks.len() {
+        let Some(second) = tracks[first]
+            .twin
+            .as_ref()
+            .filter(|twin| twin.first)
+            .and_then(|twin| tracks.iter().position(|track| track.path == twin.with))
+        else {
+            continue;
+        };
+        let shared: Vec<f64> = curves[first]
+            .iter()
+            .zip(&curves[second])
+            .map(|(a, b)| (a + b) / 2.0)
+            .collect();
+        curves[first].clone_from(&shared);
+        curves[second] = shared;
+    }
     for (track, curve) in tracks.iter_mut().zip(&curves) {
         if track.sounds() {
             track.ride = as_points(curve);
@@ -1948,7 +2239,7 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
             if !track.narrow && track.lean.abs() >= Rules::LEANS {
                 let db = 10.0 * ((1.0 + track.lean) / (1.0 - track.lean).max(1e-6)).log10();
                 track.remarks.push(Remark::Leans(half(db)));
-            } else if track.narrow && low_share(track) >= Rules::MOSTLY_LOW {
+            } else if track.narrow && track.twin.is_none() && low_share(track) >= Rules::MOSTLY_LOW {
                 track.remarks.push(Remark::KeptLow(low_share(track)));
             }
         }
@@ -2502,6 +2793,92 @@ mod tests {
             assert_eq!(left > right, pan < 0.0);
         }
         assert!(pan_gains(1.0).0.abs() < 1e-12);
+    }
+
+    /// One guitar under two microphones, the second one further away and the other way up.
+    #[test]
+    fn two_microphones_on_one_guitar_are_set_against_each_other_and_kept_together() {
+        let folder = Folder::new("twins");
+        let rate = 48_000u32;
+        let mut state = 5u32;
+        let notes = [110.0, 164.8, 220.0, 146.8, 196.0, 246.9];
+        let near: Vec<f32> = (0..rate as usize * 24)
+            .map(|n| {
+                let time = n as f64 / rate as f64;
+                let since = time % 0.3;
+                let note = notes[(time / 0.3) as usize % notes.len()];
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let blow = if since < 0.004 {
+                    ((state >> 8) as f64 / (1 << 23) as f64 - 1.0) * 0.3
+                } else {
+                    0.0
+                };
+                let level = 0.3 + 0.2 * (time / 24.0);
+                (level * (std::f64::consts::TAU * note * since).sin() * (-since * 5.0).exp() + blow) as f32
+            })
+            .collect();
+        let far: Vec<f32> = (0..near.len())
+            .map(|n| if n >= 40 { -0.6 * near[n - 40] } else { 0.0 })
+            .collect();
+        let mono = |channel: &[f32]| Audio {
+            channels: vec![channel.to_vec()],
+            rate,
+        };
+        let sources = vec![
+            folder.add("Guitare proche", &mono(&near)),
+            folder.add("Guitare loin", &mono(&far)),
+        ];
+        let mix = mix(&sources, &Options::default()).unwrap();
+        let (first, second) = (by_name(&mix, "proche"), by_name(&mix, "loin"));
+        let twin = second.twin.as_ref().expect("the second microphone is known as such");
+        assert_eq!((twin.advance, twin.inverted, twin.other), (40, true, (0, false)));
+        assert!(first.twin.as_ref().is_some_and(|twin| twin.first && !twin.moved()));
+        // One on each side, moving as one fader, and neither kept in the middle for its lows.
+        assert_eq!((first.pan, second.pan), (-Rules::TWINS, Rules::TWINS));
+        assert_eq!(first.ride, second.ride);
+        assert!(mix
+            .tracks
+            .iter()
+            .all(|track| !track.remarks.iter().any(|remark| matches!(remark, Remark::KeptLow(_)))));
+        // What the project plays of the second one is the first one again, the right way up.
+        let played = placed(second).unwrap().expect("a file of its own");
+        let same: f64 = near[..rate as usize]
+            .iter()
+            .zip(&played.channels[0])
+            .map(|(a, b)| (a * b) as f64)
+            .sum();
+        assert!(same > 0.0);
+        assert!((played.channels[0][1000] + far[1040]).abs() < 1e-4);
+        assert!(placed(first).unwrap().is_none());
+        // Asked for somewhere, a microphone goes there, and the other is no longer placed by it.
+        let mut asked = sources.clone();
+        asked[1].pan = Some(0.2);
+        let mix = super::mix(&asked, &Options::default()).unwrap();
+        assert_eq!(by_name(&mix, "loin").pan, 0.2);
+        assert_eq!(by_name(&mix, "proche").pan, 0.0);
+    }
+
+    /// A band that stands out of the slope of the spectrum, where instruments drone, is cut by
+    /// half of what it stands out by; a spectrum that keeps to its slope is left alone.
+    #[test]
+    fn a_drone_in_the_low_mids_is_cut_by_half_of_what_stands_out() {
+        let slope = |band: usize| -4.0 * (spectrum::centre(band) / 1_000.0).log2() - 40.0;
+        let mut total = [0.0f64; BANDS];
+        for (band, power) in total.iter_mut().enumerate() {
+            *power = 10f64.powf(slope(band) / 10.0);
+        }
+        assert_eq!(hump(&total, Role::Guitar), None);
+        for band in 0..BANDS {
+            if (190.0..=260.0).contains(&spectrum::centre(band)) {
+                total[band] *= 10f64.powf(0.7);
+            }
+        }
+        let Some(Band::Bell { frequency, gain_db, .. }) = hump(&total, Role::Guitar) else {
+            panic!("no cut");
+        };
+        assert!((200.0..=250.0).contains(&frequency), "{frequency}");
+        assert!((-3.5..=-2.5).contains(&gain_db), "{gain_db}");
+        assert_eq!(hump(&total, Role::Bass), None);
     }
 
     #[test]

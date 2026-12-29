@@ -233,6 +233,29 @@ est posé autrement : lecture des crêtes, 3 ms d'avance, attaque de 0,5 ms, ret
 coups trop forts sont ramenés près des autres. Comme ce sont eux qui fixaient la crête du mix,
 tout le mix y gagne en volume, et la bande du master est moins poussée.
 
+### Deux micros sur un instrument
+
+Une guitare prise par deux micros donne deux pistes du même jeu : l'une un peu en retard, son
+micro étant plus loin, et parfois en polarité inversée. Additionnées telles quelles, leurs graves
+ne s'ajoutent pas, ou se creusent. Régie compare les pistes de même rôle : si leurs attaques se
+suivent à un écart constant de moins de 5 ms, ce sont deux micros. La piste en retard est alors
+avancée, et retournée si elle est à l'envers ; le projet joue ce fichier corrigé. Les deux sont
+étirées ensemble quand elles sont ramenées au clic, reçoivent le même suivi de fader, ne sont pas
+amincies l'une contre l'autre, et vont une de chaque côté (à 50 %) : leurs graves, remis en
+phase, restent au centre. Un panoramique demandé pour l'une des deux l'emporte.
+
+### Le bourdonnement des bas-médiums
+
+Entre 150 et 350 Hz, une bande qui dépasse de plus de 4 dB la pente du spectre de la piste
+elle-même est coupée de la moitié de ce dépassement, 4 dB au plus, en cloche large. Seuls les
+sons qui remplissent le spectre sont concernés : une note seule ou un tambour ne sont pas un
+bourdonnement. Ni les voix, ni la basse, ni la grosse caisse. `--no-eq` l'enlève.
+
+### Un instrument seul
+
+Sans voix, et avec un seul instrument (une piste, ou ses deux micros), la plaque Tôle va sur
+lui, à la part qu'une voix garde quand rien ne joue derrière elle (`--plate` × `--plate-alone`).
+
 ## Le master : Bobine
 
 Le mix entier passe par Bobine, la machine à bande, posée et réglée sur le master du projet

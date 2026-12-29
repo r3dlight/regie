@@ -2885,8 +2885,11 @@ impl App {
                         {
                             let ui = &mut cell;
                             ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
-                            if track.bands.is_empty() && track.devices.is_empty() && track.timed.is_none() {
+                            if track.bands.is_empty() && track.devices.is_empty() && track.timed.is_none() && track.twin.is_none() {
                                 ui.label(dim("–"));
+                            }
+                            if let Some(said) = report::twin(lang, track) {
+                                chip(ui, lang.pick("2 micros", "2 mics"), ACCENT, false).on_hover_text(said);
                             }
                             if let Some(said) = report::timing(lang, track).filter(|_| track.timed.is_some()) {
                                 chip(ui, lang.pick("Recalée", "In time"), ACCENT, false).on_hover_text(said);

@@ -217,6 +217,30 @@ threshold on a usual blow. The usual blows and the notes stay as played, the blo
 loud are brought near the others. As they were what set the peak of the mix, the whole mix gains
 loudness, and the tape on the master is driven less.
 
+### Two microphones on one instrument
+
+A guitar under two microphones gives two tracks of one performance: one a little late, its
+microphone being further away, and sometimes the other way up. Added as they are, their lows do
+not add up, or cancel. Régie compares the tracks of one role: if their attacks follow each other
+at a steady delay under 5 ms, they are two microphones. The late track is then moved earlier,
+and turned over if it is upside down; the project plays that corrected file. The two are
+stretched as one when they are brought back to the click, get the same fader ride, are not
+thinned against each other, and go one to each side (at 50%): their lows, back in phase, stay in
+the middle. A pan asked for on either of them wins.
+
+### The drone of the low mids
+
+Between 150 and 350 Hz, a band that stands more than 4 dB above the slope of the track's own
+spectrum is cut by half of what it stands out by, 4 dB at most, with a wide bell. Only sounds
+that fill the spectrum are concerned: a single note or a drum is not a drone. Neither the voices,
+nor the bass, nor the kick drum. `--no-eq` takes it away.
+
+### An instrument alone
+
+Without a voice, and with a single instrument (one track, or its two microphones), the plate
+Tôle goes on it, at the share a voice keeps where nothing plays behind it (`--plate` ×
+`--plate-alone`).
+
 ## The master: Bobine
 
 The whole mix goes through Bobine, the tape machine, put and set on the master of the project
