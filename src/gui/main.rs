@@ -10,6 +10,7 @@ use eframe::egui::{
 use player::Player;
 use regie::dawproject::Band;
 use regie::listen::Listener;
+use regie::mastering::{self, Reading as Measured, Weight};
 use regie::mix::{self, Mix, MixError, Options, Ride, Source, Track};
 use regie::reference::{self, Gap, Lever, Profile};
 use regie::report::{self, Lang};
@@ -190,6 +191,9 @@ struct App {
     reference: Option<String>,
     /// The mix shown, measured the same way; worked out when a reference needs it.
     mine: Option<Profile>,
+    /// The measures for mastering of the mix that is there, and the work that makes them.
+    mastered: Option<Mastered>,
+    mastered_work: Option<Finished<Option<Mastered>>>,
     /// What is being listened to, and the name it will be kept under.
     listener: Option<Listener>,
     listen_name: String,
@@ -309,6 +313,13 @@ enum View {
     Tracks,
     Remarks,
     Reference,
+    Mastering,
+}
+
+/// The mix measured for mastering, and the spectrum of the stems as they were beside it.
+struct Mastered {
+    reading: Measured,
+    before: Option<[f32; regie::spectrum::BANDS]>,
 }
 
 impl App {
@@ -347,6 +358,7 @@ impl App {
             view: match std::env::var("REGIE_VIEW").as_deref() {
                 Ok("remarks") => View::Remarks,
                 Ok("reference") => View::Reference,
+                Ok("mastering") => View::Mastering,
                 _ => View::Tracks,
             },
             settings_shown: std::env::var("REGIE_SETTINGS").map_or(true, |value| value != "0"),
@@ -355,6 +367,8 @@ impl App {
             // `REGIE_REFERENCE` names the one to start with, to work on the window.
             reference: std::env::var("REGIE_REFERENCE").ok(),
             mine: None,
+            mastered: None,
+            mastered_work: None,
             listener: None,
             listen_name: String::new(),
             reference_file: None,
@@ -667,6 +681,19 @@ impl App {
                             let mix = Arc::new(mix);
                             self.peaks = [overview(&mix, false), overview(&mix, true)];
                             self.mine = None;
+                            self.mastered = None;
+                            {
+                                let (sender, receiver) = channel();
+                                let (mix, ctx) = (mix.clone(), ctx.clone());
+                                std::thread::spawn(move || {
+                                    let _ = sender.send(Measured::of(&mix.after).map(|reading| Mastered {
+                                        reading,
+                                        before: mastering::tones(&mix.before),
+                                    }));
+                                    ctx.request_repaint();
+                                });
+                                self.mastered_work = Some(receiver);
+                            }
                             self.tones = mix
                                 .tracks
                                 .iter()
@@ -703,6 +730,14 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some(mastered) = self
+            .mastered_work
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            self.mastered_work = None;
+            self.mastered = mastered;
         }
         if let Some((what, heard)) = self.hearing_work.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
             self.hearing_work = None;
@@ -1886,6 +1921,141 @@ fn ear(ui: &mut Ui, lang: Lang, does: bool) {
     }
 }
 
+/// The spectrum of the mix by thirds of an octave, from 25 Hz to 16 kHz: the proposed mix as an
+/// area, the stems as they were and the reference, if there are any, as lines over it.
+fn spectrum_chart(
+    ui: &mut Ui,
+    lang: Lang,
+    after: &[f32; regie::spectrum::BANDS],
+    before: Option<&[f32; regie::spectrum::BANDS]>,
+    reference: Option<&[f32; regie::spectrum::BANDS]>,
+) {
+    const BANDS: usize = regie::spectrum::BANDS;
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 250.0), Sense::hover());
+    let graph = Rect::from_min_max(rect.left_top() + vec2(38.0, 8.0), rect.right_bottom() - vec2(8.0, 22.0));
+    let painter = ui.painter();
+    painter.rect_filled(graph, 6.0, WELL);
+    let highest = [Some(after), before, reference]
+        .into_iter()
+        .flatten()
+        .flat_map(|tones| tones.iter())
+        .fold(f32::MIN, |top, tone| top.max(*tone));
+    let top = (highest / 5.0).ceil() * 5.0 + 5.0;
+    let depth = 55.0;
+    let x_of = |band: f32| graph.left() + 10.0 + (graph.width() - 20.0) * band / (BANDS - 1) as f32;
+    let y_of = |tone: f32| graph.top() + graph.height() * ((top - tone) / depth).clamp(0.0, 1.0);
+    let mut level = top - 5.0;
+    while level > top - depth {
+        let y = y_of(level);
+        painter.line_segment(
+            [pos2(graph.left(), y), pos2(graph.right(), y)],
+            Stroke::new(1.0_f32, mixed(WELL, LINE, 0.7)),
+        );
+        painter.text(
+            pos2(graph.left() - 6.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{level:.0}"),
+            FontId::monospace(10.5),
+            TEXT_DIM,
+        );
+        level -= 10.0;
+    }
+    for (hertz, said) in [
+        (31.5, "31"),
+        (63.0, "63"),
+        (125.0, "125"),
+        (250.0, "250"),
+        (500.0, "500"),
+        (1_000.0, "1k"),
+        (2_000.0, "2k"),
+        (4_000.0, "4k"),
+        (8_000.0, "8k"),
+        (16_000.0, "16k"),
+    ] {
+        let band = (3.0 * (hertz / 1_000.0f32).log2() + 16.0).round();
+        let x = x_of(band);
+        painter.line_segment(
+            [pos2(x, graph.top()), pos2(x, graph.bottom())],
+            Stroke::new(1.0_f32, mixed(WELL, LINE, 0.7)),
+        );
+        painter.text(
+            pos2(x, graph.bottom() + 5.0),
+            Align2::CENTER_TOP,
+            said,
+            FontId::monospace(10.5),
+            TEXT_DIM,
+        );
+    }
+    painter.text(
+        pos2(graph.right(), graph.bottom() + 5.0),
+        Align2::RIGHT_TOP,
+        "Hz",
+        FontId::monospace(10.5),
+        mixed(WELL, TEXT_DIM, 0.6),
+    );
+    let painter = painter.with_clip_rect(graph);
+    // The proposed mix: a bar for each band, and its outline.
+    let bar = (graph.width() - 20.0) / (BANDS - 1) as f32;
+    for (band, tone) in after.iter().enumerate() {
+        let x = x_of(band as f32);
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x - bar * 0.38, y_of(*tone)), pos2(x + bar * 0.38, graph.bottom())),
+            2.0,
+            mixed(WELL, ACCENT, 0.42),
+        );
+    }
+    let line = |tones: &[f32; BANDS], tint: Color32, width: f32| {
+        let points: Vec<Pos2> = tones
+            .iter()
+            .enumerate()
+            .map(|(band, tone)| pos2(x_of(band as f32), y_of(*tone)))
+            .collect();
+        painter.add(Shape::line(points, Stroke::new(width, tint)));
+    };
+    if let Some(before) = before {
+        line(before, mixed(WELL, TEXT_DIM, 0.85), 1.5);
+    }
+    line(after, ACCENT, 2.0);
+    if let Some(reference) = reference {
+        line(reference, WARN, 1.8);
+    }
+    // Under the pointer: the band and what each curve holds there.
+    if let Some(pointer) = response.hover_pos().filter(|pointer| graph.contains(*pointer)) {
+        let band = (((pointer.x - graph.left() - 10.0) / bar).round() as isize).clamp(0, BANDS as isize - 1) as usize;
+        let x = x_of(band as f32);
+        painter.line_segment(
+            [pos2(x, graph.top()), pos2(x, graph.bottom())],
+            Stroke::new(1.0_f32, TEXT_DIM),
+        );
+        let hertz = regie::spectrum::centre(band);
+        let mut said = if hertz >= 1_000.0 {
+            format!("{} kHz", lang.number(format!("{:.1}", hertz / 1_000.0)))
+        } else {
+            format!("{hertz:.0} Hz")
+        };
+        said.push_str(&format!(
+            "\n{} {} dB",
+            lang.pick("Après", "After"),
+            lang.signed(after[band] as f64)
+        ));
+        if let Some(before) = before {
+            said.push_str(&format!(
+                "\n{} {} dB",
+                lang.pick("Avant", "Before"),
+                lang.signed(before[band] as f64)
+            ));
+        }
+        if let Some(reference) = reference {
+            said.push_str(&format!(
+                "\n{} {} dB",
+                lang.pick("Référence", "Reference"),
+                lang.signed(reference[band] as f64)
+            ));
+        }
+        response.on_hover_text_at_pointer(said);
+    }
+}
+
 /// A switch, on or off.
 fn switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
@@ -2600,6 +2770,15 @@ impl App {
                     (None, Some(name)) => Some((short(name), ACCENT)),
                     (None, None) => None,
                 },
+            ),
+            (
+                View::Mastering,
+                "Mastering",
+                self.mastered.as_ref().and_then(|mastered| {
+                    let all = mastering::advice(self.lang, &mastered.reading, true, None);
+                    let care = all.iter().filter(|advice| advice.weight == Weight::Care).count();
+                    (care > 0).then(|| (care.to_string(), WARN))
+                }),
             ),
         ];
         let line = ui
@@ -3411,6 +3590,28 @@ impl App {
                 0.01,
                 percent,
             );
+            if self.options.plate > 0.0 {
+                changed |= slide(
+                    ui,
+                    lang,
+                    lang.pick("Plaque quand la voix est seule", "Plate when the vocal is alone"),
+                    &Help::new(
+                        lang,
+                        (
+                            "Ce qu'il reste de la part de plaque là où rien ne joue derrière la voix : à 50 %, une plaque de 15 % descend à 7,5 % dans ces passages, et remonte en deux à trois secondes quand l'accompagnement revient. À 100 %, la part est la même partout.",
+                            "What is left of the share of plate where nothing plays behind the vocal: at 50 %, a plate of 15 % goes down to 7.5 % in those passages, and comes back within two or three seconds when the backing returns. At 100 %, the share is the same everywhere.",
+                        ),
+                        (
+                            "Sans rien pour la couvrir, la même réverbe s'entend bien plus : une intro a cappella sonne noyée avec le réglage qui convient au refrain. Dans Bitwig, c'est une automation du bouton « Mix » de Tôle, que vous pouvez redessiner.",
+                            "With nothing to cover it, the same reverb is heard much more: an a cappella intro sounds drowned with the setting that suits the chorus. In Bitwig it is an automation of the \"Mix\" control of Tôle, which you can draw again.",
+                        ),
+                    ),
+                    &mut self.options.plate_alone,
+                    (0.0, 1.0),
+                    0.05,
+                    percent,
+                );
+            }
             hears(ui, Decision::Steady);
             changed |= slide(
                 ui,
@@ -3572,6 +3773,164 @@ impl App {
         if let Some(decision) = ui.data_mut(|data| data.remove_temp::<Decision>(egui::Id::new("hear-asked"))) {
             self.hear(ui.ctx(), Hearing::Without(decision));
         }
+    }
+
+    /// The mix as a whole, for mastering: its spectrum, its measures and what they call for.
+    fn mastering(&mut self, ui: &mut Ui, mix: Option<&Mix>) {
+        let lang = self.lang;
+        let Some(mastered) = &self.mastered else {
+            let said = if mix.is_none() || self.mastered_work.is_some() {
+                self.t("Le mix est en cours de mesure…", "The mix is being measured…")
+            } else {
+                self.t(
+                    "Il faut au moins vingt secondes de son pour juger un mix.",
+                    "At least twenty seconds of sound are needed to judge a mix.",
+                )
+            };
+            ui.label(dim(said));
+            return;
+        };
+        let reading = &mastered.reading;
+        let reference = self
+            .reference
+            .as_ref()
+            .and_then(|name| self.references.iter().find(|profile| &profile.name == name));
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.label(caps(self.t("Spectre du mix", "Spectrum of the mix")));
+                let legend = |ui: &mut Ui, tint: Color32, said: &str| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(14.0, 12.0), Sense::hover());
+                    ui.painter()
+                        .line_segment([dot.left_center(), dot.right_center()], Stroke::new(2.5_f32, tint));
+                    ui.label(dim(said));
+                };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(reference) = reference {
+                        legend(ui, WARN, &reference.name);
+                    }
+                    if mastered.before.is_some() {
+                        legend(ui, TEXT_DIM, self.t("Avant (pistes telles quelles)", "Before (stems as they were)"));
+                    }
+                    legend(ui, ACCENT, self.t("Après (le mix proposé)", "After (the proposed mix)"));
+                });
+            });
+            spectrum_chart(
+                ui,
+                lang,
+                &reading.profile.tones,
+                mastered.before.as_ref(),
+                reference.map(|profile| &profile.tones),
+            );
+            ui.label(dim(self.t(
+                "Part du son dans chaque tiers d'octave, sur tout le morceau. Passez sur une bande pour lire sa valeur.",
+                "Share of the sound in each third of an octave, over the whole song. Point at a band to read its value.",
+            )));
+        });
+
+        let (gain, _) = reading.to_streaming();
+        let tiles = [
+            (
+                self.t("Volume", "Loudness"),
+                format!("{} LUFS", lang.signed(reading.loudness)),
+                format!(
+                    "{} {} dB",
+                    self.t("streaming −14 :", "streaming −14:"),
+                    lang.signed(gain)
+                ),
+            ),
+            (
+                self.t("Crête vraie", "True peak"),
+                format!("{} dBTP", lang.signed(reading.true_peak_db)),
+                format!(
+                    "{} {} dBFS",
+                    self.t("échantillon", "sample"),
+                    lang.signed(reading.peak_db)
+                ),
+            ),
+            (
+                self.t("Dynamique", "Dynamics"),
+                format!("{} LU", lang.plain(reading.profile.range_lu)),
+                format!(
+                    "{} +{} dB",
+                    self.t("crêtes", "peaks"),
+                    lang.plain(reading.profile.crest_db)
+                ),
+            ),
+            (
+                self.t("Pente du spectre", "Fall of the spectrum"),
+                format!("{} dB/oct", lang.signed(reading.slope)),
+                self.t("usage : environ −2", "custom: about −2").to_string(),
+            ),
+            (
+                self.t("Stéréo", "Stereo"),
+                lang.signed(reading.correlation),
+                format!(
+                    "{} {} dB",
+                    self.t("grave large", "wide lows"),
+                    lang.signed(reading.low_side_db)
+                ),
+            ),
+        ];
+        let per_row = ((ui.available_width() + 8.0) / 188.0).floor().clamp(2.0, 5.0) as usize;
+        let width = (ui.available_width() - 8.0 * (per_row as f32 - 1.0)) / per_row as f32;
+        for row in tiles.chunks(per_row) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (name, value, under) in row {
+                    card().show(ui, |ui| {
+                        ui.set_width(width - 30.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.label(caps(name));
+                            ui.label(RichText::new(value).font(medium(19.0)).color(TEXT));
+                            ui.label(dim(under.as_str()));
+                        });
+                    });
+                }
+            });
+        }
+
+        ui.add_space(4.0);
+        ui.label(caps(self.t("Conseils pour le mastering", "Advice for mastering")));
+        let tape = mix.is_some_and(|mix| mix.master.is_some());
+        for advice in mastering::advice(lang, reading, tape, reference) {
+            let (tint, mark) = match advice.weight {
+                Weight::Fine => (GOOD, self.t("Bon", "Fine")),
+                Weight::Note => (ACCENT, self.t("À savoir", "To know")),
+                Weight::Care => (WARN, self.t("À reprendre", "To take up")),
+            };
+            let shown = card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&advice.title).font(medium(14.5)).color(TEXT));
+                            ui.label(RichText::new(mark).font(medium(11.5)).color(tint));
+                        });
+                        ui.add(
+                            egui::Label::new(RichText::new(plain(advice.text.clone())).size(13.5).color(TEXT_DIM))
+                                .wrap(),
+                        );
+                    });
+                });
+            });
+            let edge = shown.response.rect;
+            ui.painter().rect_filled(
+                Rect::from_min_max(edge.left_top() + vec2(1.0, 8.0), edge.left_bottom() + vec2(4.0, -8.0)),
+                2.0,
+                tint,
+            );
+        }
+        ui.label(dim(self.t(
+            "Ce sont des mesures et des usages, pas un jugement : Régie ne masterise pas, et l'oreille décide.",
+            "These are measures and customs, not a judgement: Régie does not master, and the ear decides.",
+        )));
     }
 
     /// The mix measured before and after, as a row of figures.
@@ -4127,6 +4486,11 @@ impl eframe::App for App {
                             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 6.0;
                                 self.notices(ui, &remarks);
+                            });
+                        }
+                        View::Mastering => {
+                            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                                self.mastering(ui, mix.as_deref());
                             });
                         }
                         View::Reference => {

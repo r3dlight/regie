@@ -30,6 +30,8 @@ Options
       --align <%>         part du chemin que les voix font vers la grille (50 par défaut, 0 : aucun)
       --plate <%>         part de la réverbe à plaque Tôle sur les voix, calée sur le tempo
                           (15 par défaut, 0 pour aucune, 50 au plus)
+      --plate-alone <%>   ce qu'il reste de cette part là où rien ne joue derrière la voix
+                          (50 par défaut ; 100 : la même partout)
       --no-takes          ne pas mettre au même niveau les prises d'une piste faite de plusieurs
                           (comping), avant le suivi du fader
       --breaths <dB>      ce dont le fader d'une voix descend sur ses respirations, qui restent
@@ -94,6 +96,8 @@ Options
       --align <%>         share of the way the vocals go to the grid (50 by default, 0 for none)
       --plate <%>         share of the plate reverb Tôle on the vocals, set to the tempo
                           (15 by default, 0 for none, 50 at most)
+      --plate-alone <%>   what is left of that share where nothing plays behind the voice
+                          (50 by default; 100: the same everywhere)
       --no-takes          do not bring to one level the takes of a track made of several (a
                           comp), before the fader follows
       --breaths <dB>      how far the fader of a voice comes down on its breaths, which stay in
@@ -337,7 +341,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     )
                 })?);
             }
-            "--align" | "--amount" | "--tune" | "--ride-depth" | "--tight" | "--plate" | "--steady" => {
+            "--align" | "--amount" | "--tune" | "--ride-depth" | "--tight" | "--plate" | "--plate-alone"
+            | "--steady" => {
                 let share = number(arg, value(arg)?)? / 100.0;
                 let (slot, most, least) = match arg.as_str() {
                     "--align" => (&mut parsed.align, 1.0, 0.0),
@@ -346,6 +351,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     "--steady" => (&mut parsed.options.steady, 1.0, 0.0),
                     "--tight" => (&mut parsed.options.tight, 1.0, 0.0),
                     "--plate" => (&mut parsed.options.plate, 0.5, 0.0),
+                    "--plate-alone" => (&mut parsed.options.plate_alone, 1.0, 0.0),
                     _ => (&mut parsed.options.ride_depth, 2.0, 0.5),
                 };
                 if !(least..=most).contains(&share) {

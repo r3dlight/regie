@@ -90,6 +90,33 @@ pub struct Plugin {
     pub name: String,
     /// Its state, as a `.clap-preset` file.
     pub preset: Vec<u8>,
+    /// A control of the plugin that moves along the song, if one does.
+    pub moves: Option<Moves>,
+}
+
+/// A control of a plugin automated: which, by the name the plugin knows it under, what the
+/// host shows, and where it goes: seconds and value, from 0 to 1, joined by straight lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moves {
+    pub param: String,
+    pub name: String,
+    pub value: f64,
+    pub points: Vec<(f64, f64)>,
+}
+
+/// The number a plugin built on NIH-plug gives the host for the control it calls `id`.
+pub fn clap_param(id: &str) -> u32 {
+    id.bytes()
+        .fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte as u32))
+        & !(1 << 31)
+}
+
+/// The identifier, in the project, of the automated control of the plugin `number` of a track.
+fn handle(track: &Track, number: usize) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    track.source.hash(&mut hasher);
+    format!("regie-{:016x}-{number}", hasher.finish())
 }
 
 /// Where the states of the plugins go in the archive, track by track.
@@ -192,7 +219,7 @@ impl Ids {
 pub const MASTER_PRESET: &str = "plugins/00-master.clap-preset";
 
 /// A plugin, switched on, its state at `preset` in the archive.
-pub fn plugin_xml(x: &mut String, plugin: &Plugin, preset: &str, ids: &mut Ids) {
+pub fn plugin_xml(x: &mut String, plugin: &Plugin, preset: &str, ids: &mut Ids, handle: &str) {
     let _ = writeln!(
         x,
         r#"          <ClapPlugin deviceID="{}" deviceName="{name}" deviceRole="audioFX" loaded="true" id="{}" name="{name}">"#,
@@ -200,6 +227,17 @@ pub fn plugin_xml(x: &mut String, plugin: &Plugin, preset: &str, ids: &mut Ids) 
         ids.next(),
         name = escape(&plugin.name)
     );
+    if let Some(moves) = &plugin.moves {
+        let _ = writeln!(x, "            <Parameters>");
+        let _ = writeln!(
+            x,
+            r#"              <RealParameter max="1.000000" min="0.000000" unit="normalized" value="{:.6}" id="{handle}" name="{}" parameterID="{}"/>"#,
+            moves.value,
+            escape(&moves.name),
+            clap_param(&moves.param)
+        );
+        let _ = writeln!(x, "            </Parameters>");
+    }
     let _ = writeln!(
         x,
         r#"            <Enabled value="true" id="{}" name="On/Off"/>"#,
@@ -215,8 +253,8 @@ pub fn devices_xml(x: &mut String, track: &Track, presets: &[String], ids: &mut 
     if !track.bands.is_empty() || !track.plugins.is_empty() {
         let _ = writeln!(x, "        <Devices>");
     }
-    for (plugin, preset) in track.plugins.iter().zip(presets) {
-        plugin_xml(x, plugin, preset, ids);
+    for (number, (plugin, preset)) in track.plugins.iter().zip(presets).enumerate() {
+        plugin_xml(x, plugin, preset, ids, &handle(track, number));
     }
     if !track.bands.is_empty() {
         let _ = writeln!(
@@ -358,6 +396,24 @@ pub fn lane_xml(x: &mut String, track: &Track, file: &str, external: bool, volum
         }
         let _ = writeln!(x, "        </Points>");
     }
+    for (number, plugin) in track.plugins.iter().enumerate() {
+        let Some(moves) = &plugin.moves else { continue };
+        let _ = writeln!(
+            x,
+            r#"        <Points timeUnit="beats" unit="normalized" id="{}">"#,
+            ids.next()
+        );
+        let _ = writeln!(x, r#"          <Target parameter="{}"/>"#, handle(track, number));
+        for &(seconds, value) in &moves.points {
+            let _ = writeln!(
+                x,
+                r#"          <RealPoint time="{:.6}" value="{:.6}" interpolation="linear"/>"#,
+                beats(seconds),
+                value
+            );
+        }
+        let _ = writeln!(x, "        </Points>");
+    }
 }
 
 /// The `project.xml` of these tracks. With `linked`, the sound stays where it is and the project
@@ -435,7 +491,7 @@ pub fn project_xml(tracks: &[Track], bpm: f64, linked: bool, master: Option<&Plu
     );
     if let Some(plugin) = master {
         let _ = writeln!(x, "        <Devices>");
-        plugin_xml(&mut x, plugin, MASTER_PRESET, &mut ids);
+        plugin_xml(&mut x, plugin, MASTER_PRESET, &mut ids, "");
         let _ = writeln!(x, "        </Devices>");
     }
     let _ = writeln!(x, r#"        <Mute value="false" id="{}" name="Mute"/>"#, ids.next());
@@ -613,11 +669,45 @@ mod tests {
     }
 
     #[test]
+    fn a_control_that_moves_is_declared_in_its_plugin_and_drawn_in_the_lane_of_the_track() {
+        // The number NIH-plug gives the host for the control it calls "mix".
+        assert_eq!(clap_param("mix"), 108_124);
+        let mut sung = track("Voix");
+        sung.plugins = vec![Plugin {
+            id: "org.example.plate".to_string(),
+            name: "Plate".to_string(),
+            preset: b"clap".to_vec(),
+            moves: Some(Moves {
+                param: "mix".to_string(),
+                name: "Mix".to_string(),
+                value: 0.15,
+                points: vec![(0.0, 0.075), (2.0, 0.15)],
+            }),
+        }];
+        let xml = project_xml(&[track("Basse"), sung], 120.0, false, None);
+        let declared = xml.split(r#"parameterID="108124""#).next().unwrap();
+        let handle = declared.rsplit(r#" id=""#).next().unwrap().split('"').next().unwrap();
+        assert!(handle.starts_with("regie-"), "{handle}");
+        let lane = xml
+            .split(&format!(r#"<Target parameter="{handle}"/>"#))
+            .nth(1)
+            .expect("a lane");
+        // At 120, two seconds are four beats.
+        assert!(
+            lane.starts_with("\n          <RealPoint time=\"0.000000\" value=\"0.075000\""),
+            "{lane}"
+        );
+        assert!(lane.contains(r#"<RealPoint time="4.000000" value="0.150000""#));
+        assert_eq!(xml.matches("<Parameters>").count(), 1);
+    }
+
+    #[test]
     fn a_plugin_on_the_master_is_written_in_its_channel() {
         let tape = Plugin {
             id: "x.tape".into(),
             name: "Tape".into(),
             preset: b"clap".to_vec(),
+            moves: None,
         };
         let xml = project_xml(&[track("a")], 120.0, false, Some(&tape));
         let master = xml.split(r#"role="master""#).nth(1).unwrap();
@@ -648,6 +738,7 @@ mod tests {
             id: "org.example.squeeze".to_string(),
             name: "Squeeze".to_string(),
             preset: b"clap".to_vec(),
+            moves: None,
         }];
         let xml = project_xml(&[track("Basse"), cut], 120.0, false, None);
         // At 120, a second is two beats: the second piece plays 60 ms late, from where it was cut.

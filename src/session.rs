@@ -678,7 +678,7 @@ impl Session {
         // And the tape of the new mix goes after them, switched on.
         if let Some(plugin) = output::master_plugin(mix) {
             let mut device = String::new();
-            dawproject::plugin_xml(&mut device, &plugin, dawproject::MASTER_PRESET, &mut ids);
+            dawproject::plugin_xml(&mut device, &plugin, dawproject::MASTER_PRESET, &mut ids, "");
             if let (Ok(device), Some(channel)) = (xml::parse(&device), root.find_mut(&master)) {
                 if channel.child("Devices").is_none() {
                     if let Ok(devices) = xml::parse("<Devices></Devices>") {

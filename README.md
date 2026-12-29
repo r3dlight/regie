@@ -26,9 +26,8 @@ Régie is young, and the work of one person with one song at hand. What has been
 - **In Bitwig Studio, on one real song** (a guitar and a vocal): the project opens, the plugins
   load with their state, the cut vocal plays with its fades, and a saved Bitwig project is
   mixed again beside the original, which is never written over.
-- **Measured but not yet judged by ear**: the plate reverb, the fader dips on breaths, the
-  steadying of a shaky voice, the tape on the master, the compressor for a hand played on the
-  strings, the proposals drawn from a reference song.
+- **Listened to there by its author**, and corrected from what was heard: the cutting and the
+  tuning of the vocal, the timing of the guitar, the breaths, the plate reverb.
 - **No large session went through it yet**: nothing with real drums, a bass and many tracks.
 - The window was checked on screen captures in both languages.
 
@@ -197,6 +196,16 @@ Each step of the treatment of a track (timing, tuning, cleaning, compression, pl
 on the master are kept in memory: changing a setting only redoes what depends on it. On a project
 of two four-minute tracks, the first mix takes some twenty seconds, a mix "without the plate" six.
 
+### The plate follows what plays behind the voice
+
+With nothing to cover it, the same reverb is heard much more: an intro where the voice is alone
+sounds drowned with the share that suits it once the guitar has come in. So Régie reads the
+level of the backing along the song and brings the share of plate down where it falls silent
+(`--plate-alone`, 50 % by default: a plate of 15 % goes down to 7.5 %), then back up within two
+or three seconds when it returns. In the project it is an automation of the "Mix" control of
+Tôle, on the track of the voice: it can be drawn again by hand. At 100 %, the share stays the
+same everywhere.
+
 ### Playing with the hand on the strings
 
 A guitar whose thumb beats the time on the strings, a slapped bass: short blows, ten to twenty
@@ -224,6 +233,26 @@ the mix sounds clearly louder (7 dB more on a very dynamic guitar and vocal with
 setting. In a Bitwig project opened again, the devices that sat on the master stay switched off,
 and Bobine comes after them.
 
+## For mastering
+
+Régie does not master, but the **Mastering** tab and the end of the report say where the mix
+stands before that step:
+
+- the **spectrum of the mix** by thirds of an octave, from 25 Hz to 16 kHz: the proposed mix, the
+  stems as they were, and the reference song if there is one;
+- the **loudness** and what is missing to reach that of the services (−14 LUFS, true peak under
+  −1 dBTP), with what a limiter would have to take off to get there: up to 3 dB it is not heard,
+  beyond 6 the peaks are better held in the mix;
+- the **true peak**, read between the samples, and the headroom left;
+- the **dynamics** (range of the loudness, height of the peaks);
+- the **tonal balance**: against the reference song, or failing that the fall of the spectrum
+  against that of commercial records (about 2 dB an octave by thirds of an octave; Pestana et
+  al., 2013);
+- the **stereo**: holding in mono, width of the lows;
+- the order of the devices on the master, and the export.
+
+These are measures and customs, not a judgement.
+
 ## Vocals in time
 
 With a tempo given (`--bpm`, or the field at the bottom of the window), the vocals are **cut at
@@ -237,8 +266,7 @@ by passage (12 s around each instant); the sound is slid by as much with a stret
 one percent that keeps the pitch (WSOLA): each stroke keeps its place among its neighbours, it is
 the whole passage that comes back to the click. The vocals are not stretched: their pieces go
 with the instruments they were sung against. The project then plays a copy of the track put back
-in time, written in the folder `timed`; a drift that stays under 10 ms is left alone. This
-stretch has never been tuned by ear.
+in time, written in the folder `timed`; a drift that stays under 10 ms is left alone.
 
 - No vocal is stretched. Only what is separated from its neighbours by a deep dip of the level
   moves: words and phrases, not the syllables inside a held phrase, which sliding would break.
@@ -280,8 +308,8 @@ A **vocal style** chooses the cleaning, the compression and the colour (`--voice
 | `intimate` | 9, 0, 5 dB | Velvet, 3:1, 5 dB off, valleys up by 3 dB | −2 dB at 250 Hz, +2.5 dB above 12 kHz |
 | `spoken` | 12, 12, 6 dB | Clean, 5:1, 7 dB off | −2 dB at 250 Hz, +2 dB at 3 kHz |
 
-**These figures are choices of mine, and none has been tuned by ear.** They are a starting point
-of the kind a vocal chain offers, not the result of listening tests. Compared with a commercial
+**These figures are choices of mine.** They are a starting point of the kind a vocal chain
+offers, not the result of listening tests. Compared with a commercial
 vocal suite, there is no reverb, delay, doubling, harmony or saturation: none of these plugins
 does that, and Régie does not write the state of plugins it cannot run.
 

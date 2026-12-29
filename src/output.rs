@@ -1,5 +1,6 @@
 //! Writing what a mix gives: the project, the two files to compare, and the report.
 
+use crate::chain::Summary;
 use crate::dawproject;
 use crate::mix::Mix;
 use crate::report::{self, Lang};
@@ -102,6 +103,15 @@ pub fn project_tracks(mix: &Mix, timed: &[(PathBuf, PathBuf)]) -> Vec<dawproject
                     id: device.id.to_string(),
                     name: device.name.to_string(),
                     preset: device.preset.clone(),
+                    moves: match &device.summary {
+                        Summary::Reverbed { mix, moves, .. } if !moves.is_empty() => Some(dawproject::Moves {
+                            param: "mix".to_string(),
+                            name: "Mix".to_string(),
+                            value: *mix,
+                            points: moves.clone(),
+                        }),
+                        _ => None,
+                    },
                 })
                 .collect(),
         })
@@ -114,6 +124,7 @@ pub fn master_plugin(mix: &Mix) -> Option<dawproject::Plugin> {
         id: device.id.to_string(),
         name: device.name.to_string(),
         preset: device.preset.clone(),
+        moves: None,
     })
 }
 

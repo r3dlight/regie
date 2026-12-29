@@ -244,7 +244,14 @@ pub enum Summary {
         output_db: f64,
     },
     /// Tôle: the plate, how long it lasts and how much of it there is.
-    Reverbed { decay_s: f64, predelay_ms: f64, mix: f64 },
+    Reverbed {
+        decay_s: f64,
+        predelay_ms: f64,
+        mix: f64,
+        /// Where the share of the plate moves along the song, in seconds and as a share: less
+        /// where the voice is alone. None if it stays put.
+        moves: Vec<(f64, f64)>,
+    },
     /// Relief.
     Compressed {
         reading: Reading,
@@ -532,6 +539,7 @@ pub fn voice(
     key: Option<u8>,
     breaths: bool,
     plate: f64,
+    moves: &[(f64, f64)],
     bpm: f64,
     steady: f64,
     warmth: f64,
@@ -574,9 +582,13 @@ pub fn voice(
         |audio| real::compress(audio, &recipe.squeeze),
     ));
     if plate > 0.0 {
-        devices.extend(step(audio, &mut id, "plate", format!("{plate} {bpm}"), |audio| {
-            real::reverb(audio, plate, bpm)
-        }));
+        devices.extend(step(
+            audio,
+            &mut id,
+            "plate",
+            format!("{plate} {bpm} {moves:?}"),
+            |audio| real::reverb(audio, plate, moves, bpm),
+        ));
     }
     Treatment {
         devices,
@@ -597,6 +609,7 @@ pub fn voice(
     _key: Option<u8>,
     _breaths: bool,
     _plate: f64,
+    _moves: &[(f64, f64)],
     _bpm: f64,
     _steady: f64,
     _warmth: f64,
@@ -1201,7 +1214,11 @@ mod real {
 
     /// Puts the voice through the plate reverb Tôle: its "close vocal" start, the decay set to
     /// the tempo, `mix` of plate in what comes out. The plate goes on a little after the take.
-    pub fn reverb(audio: &mut Audio, mix: f64, bpm: f64) -> Option<Device> {
+    ///
+    /// With `moves` (seconds and share, joined by straight lines) the share follows them, as the
+    /// host does when it automates the control: the plate alone is made once, and mixed with
+    /// the take by the law of the plugin, equal power.
+    pub fn reverb(audio: &mut Audio, mix: f64, moves: &[(f64, f64)], bpm: f64) -> Option<Device> {
         if mix <= 0.0 {
             return None;
         }
@@ -1211,7 +1228,31 @@ mod real {
             ..tole::presets::PRESETS[0].settings
         };
         let mut plate = Plate::new(audio.rate as f64);
-        run(&mut audio.channels, 0, |block| plate.process(&settings, block, |_| {}));
+        if moves.is_empty() {
+            run(&mut audio.channels, 0, |block| plate.process(&settings, block, |_| {}));
+        } else {
+            let alone = Plating { mix: 1.0, ..settings };
+            let mut wet = audio.channels.clone();
+            run(&mut wet, 0, |block| plate.process(&alone, block, |_| {}));
+            let rate = audio.rate as f64;
+            let mut next = 0;
+            for frame in 0..audio.frames() {
+                let time = frame as f64 / rate;
+                while next < moves.len() && moves[next].0 <= time {
+                    next += 1;
+                }
+                let share = match (next.checked_sub(1).map(|n| moves[n]), moves.get(next)) {
+                    (Some(from), Some(to)) => from.1 + (to.1 - from.1) * (time - from.0) / (to.0 - from.0).max(1e-9),
+                    (Some(only), None) | (None, Some(&only)) => only.1,
+                    (None, None) => settings.mix,
+                };
+                let turn = share.clamp(0.0, 1.0) * std::f64::consts::FRAC_PI_2;
+                let (plate, take) = (turn.sin() as f32, turn.cos() as f32);
+                for (channel, wet) in audio.channels.iter_mut().zip(&wet) {
+                    channel[frame] = take * channel[frame] + plate * wet[frame];
+                }
+            }
+        }
         let values = params(&[
             ("predelay", float(settings.predelay_ms)),
             ("decay", float(settings.decay_s)),
@@ -1233,6 +1274,7 @@ mod real {
                 decay_s: settings.decay_s,
                 predelay_ms: settings.predelay_ms,
                 mix: settings.mix,
+                moves: moves.to_vec(),
             },
         })
     }
@@ -1777,8 +1819,27 @@ mod real {
                     *sample = (n as f32 * 0.06).sin() * 0.4;
                 }
             }
-            assert!(reverb(&mut audio.clone(), 0.0, 120.0).is_none());
-            let device = reverb(&mut audio, 0.2, 100.0).unwrap();
+            assert!(reverb(&mut audio.clone(), 0.0, &[], 120.0).is_none());
+            // A share that is told to stay at 10 % all along is the plate at 10 %, and one that
+            // comes down leaves less plate at the end than one that stays.
+            let (mut put, mut held, mut falling) = (audio.clone(), audio.clone(), audio.clone());
+            reverb(&mut put, 0.1, &[], 100.0);
+            let moved = reverb(&mut held, 0.2, &[(0.0, 0.1), (2.0, 0.1)], 100.0).unwrap();
+            let apart = put.channels[0]
+                .iter()
+                .zip(&held.channels[0])
+                .fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
+            assert!(apart < 1e-3, "{apart}");
+            assert!(matches!(moved.summary, Summary::Reverbed { ref moves, .. } if moves.len() == 2));
+            reverb(&mut falling, 0.2, &[(0.0, 0.2), (0.4, 0.05)], 100.0);
+            let tail = |audio: &Audio| {
+                audio.channels[0][RATE as usize / 2..]
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+            };
+            assert!(tail(&falling) < tail(&held) * 0.5);
+            let device = reverb(&mut audio, 0.2, &[], 100.0).unwrap();
             assert_eq!(audio.frames(), RATE as usize * 2);
             // Half a second after the sound has stopped, the plate is still heard.
             let later = &audio.channels[0][RATE as usize / 2..RATE as usize];

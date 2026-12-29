@@ -6,6 +6,7 @@ pub mod demo;
 pub mod filters;
 pub mod listen;
 pub mod loudness;
+pub mod mastering;
 pub mod mix;
 pub mod output;
 pub mod reference;

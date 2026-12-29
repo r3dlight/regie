@@ -29,9 +29,8 @@ vérifié à ce jour :
 - **Dans Bitwig Studio, sur un vrai morceau** (une guitare et une voix) : le projet s'ouvre, les
   plugins se chargent avec leur état, la voix coupée joue avec ses fondus, et un projet Bitwig
   enregistré est mixé de nouveau à côté de l'original, qui n'est jamais écrasé.
-- **Mesuré mais pas encore jugé à l'oreille** : la réverbe à plaque, la baisse du fader sur les
-  respirations, la stabilisation d'une voix tremblante, la bande sur le master, le compresseur
-  du jeu frappé, les propositions tirées d'un morceau de référence.
+- **Écouté là par son auteur**, et corrigé d'après ce qui s'entendait : la découpe et la justesse
+  de la voix, le calage de la guitare, les respirations, la réverbe à plaque.
 - **Aucune grosse session n'y est encore passée** : rien avec une vraie batterie, une basse et
   beaucoup de pistes.
 - La fenêtre a été vérifiée sur des captures d'écran dans les deux langues.
@@ -213,6 +212,16 @@ bande du master sont gardées en mémoire : changer un réglage ne refait que ce
 un projet de deux pistes de quatre minutes, le premier mix prend une vingtaine de secondes, un
 mix « sans la plaque » six.
 
+### La plaque suit ce qui joue derrière la voix
+
+Sans rien pour la couvrir, la même réverbe s'entend bien plus : une intro où la voix est seule
+sonne noyée avec le dosage qui convient une fois la guitare entrée. Régie lit donc le niveau de
+l'accompagnement au fil du morceau et baisse la part de plaque là où il se tait
+(`--plate-alone`, 50 % par défaut : une plaque de 15 % descend à 7,5 %), puis la remonte en deux
+à trois secondes quand il revient. Dans le projet, c'est une automation du bouton « Mix » de
+Tôle, sur la piste de la voix : elle se redessine à la main. À 100 %, la part reste la même
+partout.
+
 ### Le jeu frappé
 
 Une guitare dont le pouce marque le temps sur les cordes, une basse slappée : des coups brefs,
@@ -240,6 +249,26 @@ le mix sonne nettement plus fort (7 dB de plus sur un guitare-voix très dynamiq
 du réglage. Dans un projet Bitwig rouvert, les appareils qui étaient sur le master restent
 éteints, et Bobine vient après eux.
 
+## Pour le mastering
+
+Régie ne masterise pas, mais l'onglet **Mastering** et la fin du rapport disent où en est le mix
+avant cette étape :
+
+- le **spectre du mix** par tiers d'octave, de 25 Hz à 16 kHz : le mix proposé, les pistes telles
+  quelles, et le morceau de référence s'il y en a un ;
+- le **volume** et ce qui manque pour celui des plateformes (−14 LUFS, crête vraie sous −1 dBTP),
+  avec ce qu'un limiteur devrait retirer pour y arriver : jusqu'à 3 dB il ne s'entend pas,
+  au-delà de 6 il vaut mieux tenir les pointes dans le mix ;
+- la **crête vraie**, lue entre les échantillons, et la marge qui reste ;
+- la **dynamique** (plage du volume, hauteur des crêtes) ;
+- l'**équilibre des fréquences** : contre le morceau de référence, ou à défaut la pente du spectre
+  contre celle des disques du commerce (environ 2 dB par octave en tiers d'octave ; Pestana et
+  al., 2013) ;
+- la **stéréo** : tenue en mono, largeur du grave ;
+- l'ordre des appareils sur le master et l'export.
+
+Ce sont des mesures et des usages, pas un jugement.
+
 ## Les voix calées
 
 Avec un tempo donné (`--bpm`, ou le champ en bas de la fenêtre), les voix sont **coupées à leurs
@@ -254,7 +283,7 @@ de moins d'un pour cent, qui garde la hauteur (WSOLA) : chaque coup garde sa pla
 voisins, c'est le passage entier qui revient sur le clic. Les voix, elles, ne sont pas étirées :
 leurs morceaux suivent les instruments avec lesquels elles ont été chantées. Le projet joue alors
 une copie recalée de la piste, écrite dans le dossier `recalées` ; un écart qui reste sous 10 ms
-est laissé tel quel. Cet étirement n'a jamais été réglé à l'oreille.
+est laissé tel quel.
 
 - Aucune voix n'est étirée. Seul bouge ce qu'un creux profond du niveau sépare de ses voisins : des mots
   et des phrases, pas les syllabes d'une phrase tenue, qu'un glissement casserait. À l'intérieur
@@ -297,8 +326,8 @@ la dose :
 | `intime` | 9, 0, 5 dB | Velours, 3:1, 5 dB retirés, creux remontés de 3 dB | −2 dB à 250 Hz, +2,5 dB au-dessus de 12 kHz |
 | `parle` | 12, 12, 6 dB | Net, 5:1, 7 dB retirés | −2 dB à 250 Hz, +2 dB à 3 kHz |
 
-**Ces chiffres sont des choix de ma part, et aucun n'a été réglé à l'oreille.** C'est un point de
-départ comme en propose une chaîne de voix, pas le résultat de tests d'écoute. Face à une suite
+**Ces chiffres sont des choix de ma part.** C'est un point de départ comme en propose une
+chaîne de voix, pas le résultat de tests d'écoute. Face à une suite
 de voix du commerce, il n'y a ni réverbération, ni délai, ni doublage, ni harmonies, ni
 saturation : aucun de ces plugins ne le fait, et Régie n'écrit pas l'état de plugins qu'il ne
 peut pas faire tourner.

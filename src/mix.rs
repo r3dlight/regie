@@ -72,6 +72,9 @@ pub struct Options {
     pub takes: bool,
     /// Share of the plate reverb Tôle on the voices, from 0 (none) to 1; it needs the plugins.
     pub plate: f64,
+    /// What is kept of that share where the voice is alone, from 0 to 1: with nothing behind
+    /// it to cover the plate, the same share sounds like more. 1 leaves it the same everywhere.
+    pub plate_alone: f64,
     /// Whether the tracks go through the plugins they need, which are then written on them.
     pub plugins: bool,
     /// What is wanted of the voices, how much of it, and how far they are tuned to their scale
@@ -141,6 +144,7 @@ impl Default for Options {
             align: 0.0,
             breaths: 6.0,
             plate: 0.15,
+            plate_alone: 0.5,
             takes: true,
             toward: [0.0; 4],
             per_beat: 4,
@@ -1563,7 +1567,51 @@ fn sampled(points: &[(f64, f64)], length: usize) -> Vec<f64> {
 
 /// Puts a voice in time, runs a track through the plugins it needs, and measures it again as
 /// it then sounds.
-fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Track, MixError> {
+/// The backing counts as there from this far under its own loudness, and as gone this much
+/// lower still, in LU. Choices.
+const BACKING_THERE: f64 = 10.0;
+const BACKING_GONE: f64 = 10.0;
+
+/// Where the share of the plate on the voices moves along the song: less where nothing plays
+/// behind them, since nothing then covers the plate. Seconds and share; nothing if it stays put.
+fn plate_moves(tracks: &[Track], options: &Options) -> Vec<(f64, f64)> {
+    if !options.plugins || options.plate <= 0.0 || options.plate_alone >= 1.0 {
+        return Vec::new();
+    }
+    let backing: Vec<&Track> = tracks
+        .iter()
+        .filter(|track| track.sounds() && !matches!(track.role, Role::Lead | Role::Backing))
+        .collect();
+    let length = backing.iter().map(|track| track.power.len()).max().unwrap_or(0);
+    let mut power = vec![0.0; length];
+    for track in &backing {
+        for (sum, power) in power.iter_mut().zip(&track.power) {
+            *sum += power;
+        }
+    }
+    let Some(usual) = loudness::integrated(&power, Measure::TRACK) else {
+        return Vec::new();
+    };
+    // Read over a second, then eased over two: the plate does not jump with every chord.
+    let there: Vec<f64> = centred(&power, 10)
+        .into_iter()
+        .map(|power| ((loudness::lufs(power) - (usual - BACKING_THERE - BACKING_GONE)) / BACKING_GONE).clamp(0.0, 1.0))
+        .collect();
+    let percent: Vec<f64> = centred(&there, 20)
+        .into_iter()
+        .map(|there| 100.0 * options.plate * (options.plate_alone + (1.0 - options.plate_alone) * there))
+        .collect();
+    let points = as_points(&percent);
+    if points.iter().all(|point| point.1 == points[0].1) {
+        return Vec::new();
+    }
+    points
+        .into_iter()
+        .map(|(seconds, percent)| (seconds, percent / 100.0))
+        .collect()
+}
+
+fn treated(track: &Track, options: &Options, grid: Option<&Grid>, plate: &[(f64, f64)]) -> Result<Track, MixError> {
     let voice = matches!(track.role, Role::Lead | Role::Backing);
     let mut audio = load(&track.path)?;
     let mut track = track.clone();
@@ -1627,6 +1675,7 @@ fn treated(track: &Track, options: &Options, grid: Option<&Grid>) -> Result<Trac
                 options.key,
                 options.breaths > 0.0,
                 options.plate,
+                plate,
                 options.bpm,
                 options.steady,
                 options.warmth,
@@ -1772,8 +1821,9 @@ pub fn mix(sources: &[Source], options: &Options) -> Result<Mix, MixError> {
     });
     if grid.is_some() || options.plugins {
         let sounding: Vec<usize> = (0..tracks.len()).filter(|&index| tracks[index].sounds()).collect();
+        let plate = plate_moves(&tracks, options);
         for chunk in sounding.chunks(std::thread::available_parallelism().map_or(2, |count| count.get())) {
-            let results = in_parallel(chunk, |&index| treated(&tracks[index], options, grid.as_ref()));
+            let results = in_parallel(chunk, |&index| treated(&tracks[index], options, grid.as_ref(), &plate));
             for (&index, result) in chunk.iter().zip(results) {
                 tracks[index] = result?;
             }

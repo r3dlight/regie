@@ -67,7 +67,7 @@ impl Lang {
     }
 
     /// A number the way the language writes it.
-    fn number(self, text: String) -> String {
+    pub fn number(self, text: String) -> String {
         match self {
             Lang::Fr => text.replace('.', ",").replace('-', "−"),
             Lang::En => text.replace('-', "−"),
@@ -545,14 +545,29 @@ pub fn device(lang: Lang, device: &Device) -> String {
             decay_s,
             predelay_ms,
             mix,
+            moves,
         } => format!(
-            "Tôle : {} {} s, {} {:.0} ms, {} {}",
+            "Tôle : {} {} s, {} {:.0} ms, {} {}{}",
             lang.pick("plaque de", "plate of"),
             lang.number(format!("{decay_s:.2}")),
             lang.pick("pré-délai", "pre-delay"),
             predelay_ms,
             lang.pick("dosage", "mix"),
-            percent(*mix)
+            percent(*mix),
+            match moves.iter().map(|point| point.1).min_by(f64::total_cmp) {
+                Some(least) => format!(
+                    ", {} {} {} ({} {})",
+                    lang.pick("ramené jusqu'à", "brought down to"),
+                    percent(least),
+                    lang.pick(
+                        "là où rien ne joue derrière la voix",
+                        "where nothing plays behind the voice"
+                    ),
+                    moves.len(),
+                    lang.pick("points d'automation", "automation points")
+                ),
+                None => String::new(),
+            }
         ),
         Summary::Tamed {
             taps,
@@ -831,6 +846,12 @@ pub fn text(lang: Lang, mix: &Mix, bpm: f64) -> String {
     let _ = writeln!(out, "\n{}", lang.pick("Le mix, mesuré", "The mix, measured"));
     figures(lang, &mut out, &mix.was, &mix.is);
     remarks(lang, &mut out, mix);
+    if let Some(reading) = crate::mastering::Reading::of(&mix.after) {
+        let _ = writeln!(out, "\n{}", lang.pick("Pour le mastering", "For mastering"));
+        for line in crate::mastering::lines(lang, &reading, mix.master.is_some()) {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
     out
 }
 
